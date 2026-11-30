@@ -1044,8 +1044,46 @@ def start_frontend_watchdog(api, timeout=30):
                      daemon=True).start()
 
 
+# MailDaan must run exactly once per Windows session: an in-app update
+# closes this process and the installer relaunches the app, and a user
+# double-clicking the shortcut at the same instant must not open a second
+# window over the same archive. The first process to start holds a named
+# mutex for its whole lifetime; a later process finds it and exits quietly,
+# leaving the running instance untouched.
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def acquire_single_instance_lock():
+    """Create the per-session single-instance mutex.
+
+    Returns the mutex handle for the caller to keep alive for the whole
+    process lifetime, or None when another MailDaan instance already holds
+    it. The name is prefixed with 'Local\\' so the lock is per-session
+    instead of spanning Terminal Services sessions.
+    """
+    import ctypes
+    import ctypes.wintypes
+    error_already_exists = 183
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    kernel32.CreateMutexW.argtypes = [
+        ctypes.wintypes.LPCVOID, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+    name = "Local\\MailDaan-instance-" + config.APP_ID
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle or kernel32.GetLastError() == error_already_exists:
+        if handle:
+            kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
 def main():
     setup_logging()
+    global _SINGLE_INSTANCE_MUTEX
+    _SINGLE_INSTANCE_MUTEX = acquire_single_instance_lock()
+    if _SINGLE_INSTANCE_MUTEX is None:
+        logger.info("another MailDaan instance is already running; exiting")
+        return
     logger.info("MailDaan %s starting", config.APP_VERSION)
     settings = config.load_settings()
     configure_webview2_runtime()

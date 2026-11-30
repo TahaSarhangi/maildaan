@@ -2816,9 +2816,10 @@ async function bootstrap() {
 /* Verify the outcome of an applied update before reporting anything. The
    previous session recorded the version it handed to the installer — a
    persistent record, so it survives the restart — and success is announced
-   only when this build's version matches it exactly. A cancelled or failed
-   install, or a relaunch into a different version, stays silent: this must
-   never claim success falsely. The record is cleared either way, so the
+   only when this build's version matches it exactly. A mismatch means the
+   installer was cancelled, its elevation was declined, or it failed: it is
+   reported as a clear error, never as a false success, while the previous
+   installation stays fully usable. The record is cleared either way, so the
    notice can never be shown more than once. */
 function checkPendingUpdate(pendingVersion) {
   if (!pendingVersion) return;
@@ -2831,7 +2832,16 @@ function checkPendingUpdate(pendingVersion) {
       t("update.successTitle", "Update Complete"),
       t("update.successBody", "MailDaan was successfully updated to version {version}.")
         .replace("{version}", toDigits(expected)));
+    return;
   }
+  // The recorded hand-off did not produce this build: report the mismatch
+  // clearly, keep the previous installation usable, and leave the verified
+  // installer cached so the user can retry from the update icon.
+  infoModal(
+    t("update.failedTitle", "Update Not Completed"),
+    t("update.failedBody",
+      "The update to version {version} was not installed. This version of MailDaan is unchanged and still usable. You can try installing it again from the update icon.")
+      .replace("{version}", toDigits(expected)));
 }
 
 function finishBoot() {

@@ -8,7 +8,7 @@ search and export your email — **completely offline**.
 **Language:** [English](README.md) · [فارسی (Persian)](README.fa.md)
 
 - **Developer:** Titanium — https://github.com/TahaSarhangi
-- **Version:** 1.4.2
+- **Version:** 1.4.3
 - **License:** MIT (see [LICENSE](LICENSE))
 
 ## Why MailDaan
@@ -42,7 +42,11 @@ an existing archive, never needs one.
   **Remind me later**. The moment you choose **Install now**, a progress card appears
   immediately — naming the version being installed and explaining that MailDaan will
   close and reopen by itself — before the installer is ever launched, and the action can
-  never be triggered twice at once. It never installs while a synchronization is running
+  never be triggered twice at once. The installer then runs unattended with its native
+  progress window (no wizard pages to click through, Windows still asks for its normal
+  permission) and MailDaan relaunches by itself as the same, non-elevated user; on
+  restart it verifies the actually installed version and reports success or a clear
+  failure. It never installs while a synchronization is running
   and never cancels one without your consent.
 - **Clear bilingual errors** — every failure (connection, IMAP, certificate, export, …)
   is reported as a concrete, human-readable message in Persian or English instead of a
@@ -94,7 +98,7 @@ an existing archive, never needs one.
 
 ## Completely offline installer
 
-`MailDaan-Setup-1.4.2.exe` is a single, fully self-contained setup program:
+`MailDaan-Setup-1.4.3.exe` is a single, fully self-contained setup program:
 
 - It embeds the official **Microsoft Edge WebView2 Fixed Version Runtime (x64)** and uses
   that private copy, so setup **never installs, downloads or asks for** a system WebView2
@@ -118,10 +122,10 @@ These screens were captured in a live environment.
 
 ## Download and install
 
-1. Download **`MailDaan-Setup-1.4.2.exe`** from the
+1. Download **`MailDaan-Setup-1.4.3.exe`** from the
    [Releases](https://github.com/TahaSarhangi/maildaan/releases) page.
 2. Run it — no internet connection is required. Verify the download anytime against the
-   published `MailDaan-Setup-1.4.2.exe.sha256` checksum file.
+   published `MailDaan-Setup-1.4.3.exe.sha256` checksum file.
 3. Launch **MailDaan** from the Start Menu (an optional desktop shortcut is offered).
 
 Your archive is stored separately in `%LOCALAPPDATA%\MailDaan` and survives updates and
@@ -147,6 +151,35 @@ uninstallations.
 6. **Create an Excel report** (optional) — open the report dialog, pick the purpose and
    scope (dates, folders, direction, drafts, keyword) and the sheets you want, and
    generate a formatted bilingual workbook with summaries, charts and statistics.
+
+## What's new in 1.4.3
+
+- **Seamless in-app updates** — after approving an update, the installation could not
+  complete itself without further clicks: MailDaan handed the verified installer to
+  Windows without arguments, so Inno Setup always showed its full wizard and the update
+  could never finish without clicking *Next*, *Install* and *Finish*, then launching
+  MailDaan again by hand. The hand-off now starts the installer unattended (`/SILENT`,
+  `/SUPPRESSMSGBOXES`, `/SP-`, `/NORESTART`), so only the native progress window appears
+  and no interaction is needed; Windows still asks for its normal permission and nothing
+  security-relevant is bypassed. The installer is started through the shell's plain *open*
+  verb rather than an explicit *run as administrator*, so Windows elevates it the same way
+  a double-click does and the installer can relaunch MailDaan as the ordinary desktop
+  user — never elevated, never pointed at another account's data. MailDaan now refuses to
+  run a second time in the same session, so the relaunch can never open a duplicate
+  window. On restart, the actually installed version is verified first: success is
+  announced only on an exact match, and a cancelled, declined or failed install is now
+  reported as a clear localized error instead of silence, with the verified installer
+  kept ready for a retry.
+- **Fixed the language-selection flash at startup** — on an installation where a language
+  had already been chosen, the first-run language screen was still painted for about a
+  second on every launch, because it was the only screen in the interface not hidden by
+  default and nothing removed it until the startup sequence finished loading settings.
+  The screen and the surrounding window frame are now hidden until startup has applied
+  the saved language and theme, so a returning user goes straight into the prepared
+  interface in one step; a genuine first run still shows the language selection exactly
+  as before. *(Upgrading from 1.4.2 to 1.4.3 itself still runs the old, interactive
+  updater one last time, because 1.4.2 cannot pass the new unattended parameters —
+  updates from 1.4.3 onward are designed to install without further interaction.)*
 
 ## What's new in 1.4.2
 

@@ -22,7 +22,7 @@
 ; ============================================================================
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.2"
+  #define MyAppVersion "1.4.3"
 #endif
 
 #define AppIdGuid "{{F8FF4FD1-7339-4E20-B086-F2E1D3428142}"
@@ -151,7 +151,19 @@ Name: "{group}\Uninstall MailDaan"; Filename: "{uninstallexe}"
 Name: "{commondesktop}\MailDaan"; Filename: "{app}\MailDaan.exe"; Tasks: desktopicon; Comment: "Offline email archive and explorer"
 
 [Run]
-Filename: "{app}\MailDaan.exe"; Description: "{cm:LaunchProgram,MailDaan}"; Flags: postinstall nowait skipifsilent
+; Interactive installs keep the normal "Launch MailDaan" check box on the
+; final wizard page. The updater's silent hand-off removes that check box
+; (the entry runs automatically when skipifsilent is absent) and relaunches
+; MailDaan as the ordinary desktop user instead of the elevated installer
+; process: runasoriginaluser starts it through the unelevated 'outer' setup
+; process that Windows keeps alive when setup was elevated by the shell
+; through the standard elevation moniker — which is how the updater starts
+; it, never with an explicit 'runas'. The relaunched MailDaan therefore
+; runs non-elevated and reads its own user's %LOCALAPPDATA% data. When a
+; user starts setup elevated directly (Run as administrator), there is no
+; outer process and runasoriginaluser falls back to that same current user,
+; never another account's data.
+Filename: "{app}\MailDaan.exe"; Description: "{cm:LaunchProgram,MailDaan}"; Flags: postinstall nowait runasoriginaluser
 
 [UninstallDelete]
 ; Deliberately empty: user data under %LOCALAPPDATA%\MailDaan (email

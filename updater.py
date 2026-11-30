@@ -23,15 +23,32 @@ def _version(value):
 
 
 def _launch_installer(path):
-    """Start the verified installer elevated and detached from this process.
+    """Start the verified installer detached from this process.
 
-    The MailDaan installer (Inno Setup) runs with an asInvoker manifest and
-    requests elevation itself, so it must be started the same way Explorer
-    starts a double-clicked program: through the shell, not CreateProcess.
-    ShellExecuteW("runas") raises the UAC prompt the installer needs and the
-    new process is owned by the shell, so it survives MailDaan's exit and is
-    never killed when the application closes. A bare subprocess.Popen call
-    cannot trigger that prompt, leaving the app closed and nothing installed.
+    The MailDaan installer requires elevation (PrivilegesRequired=admin in
+    the Inno Setup script, so its manifest says requireAdministrator) and
+    must be started through the shell — like Explorer starting a
+    double-clicked program — never via CreateProcess, which cannot raise
+    the UAC prompt at all.
+
+    It is started with the plain 'open' verb, NOT an explicit 'runas':
+    Windows then elevates the installer itself through the standard
+    elevation moniker, exactly as on a double-click. The UAC prompt still
+    appears (legitimate Windows security, never bypassed), but an
+    unelevated 'outer' setup process stays alive for the whole installation
+    because the installer needs it to relaunch MailDaan as the ordinary
+    desktop user. An explicit 'runas' would run the installer with no such
+    outer process, and MailDaan would come back elevated — running with the
+    wrong (elevated) integrity level.
+
+    /SILENT runs the installer with no wizard pages to click while still
+    showing the native progress window; /SUPPRESSMSGBOXES keeps an
+    unattended failure from blocking on a dialog that MailDaan (already
+    closing) cannot answer — the restarted MailDaan reports the real
+    outcome after verifying the installed version; /SP- skips the 'this
+    will install' confirmation; /NORESTART keeps setup from restarting
+    Windows. A user running the standalone installer by hand still gets the
+    normal interactive wizard: these arguments only affect this hand-off.
 
     Raises OSError when the user declines the prompt or the file cannot be
     started, so the caller keeps the application open and reports the failure.
@@ -43,7 +60,8 @@ def _launch_installer(path):
     # build would truncate the handle and misread it as an error code.
     shell32.ShellExecuteW.restype = ctypes.c_void_p
     full = os.path.abspath(path)
-    handle = shell32.ShellExecuteW(None, "runas", full, None,
+    params = "/SILENT /SP- /NORESTART /SUPPRESSMSGBOXES"
+    handle = shell32.ShellExecuteW(None, None, full, params,
                                    os.path.dirname(full), sw_shownormal)
     code = int(handle or 0)
     if code <= 32 or code == error_cancelled:
