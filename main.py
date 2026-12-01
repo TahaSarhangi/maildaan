@@ -946,16 +946,15 @@ def log_startup_exception(exc):
         pass
 
 
-def show_startup_error(lang):
+def show_startup_error(lang, message_key="startupFailed"):
     """Short localized dialog when the application window cannot start.
 
     The actual error is written to the application log by the caller; the
-    dialog never asks the user to download anything (MailDaan ships its own
-    WebView2 runtime).
+    dialog points the user at the log folder and (for the missing-runtime
+    case) at the Microsoft WebView2 Runtime.
     """
     try:
         import ctypes
-        message_key = "startupFailed"
         try:
             locale_path = os.path.join(config.get_ui_dir(), "locales",
                                        (lang or "en") + ".json")
@@ -972,12 +971,40 @@ def show_startup_error(lang):
 
 
 def webview2_runtime_present():
-    """True when the Edge WebView2 runtime binaries are actually on disk.
+    """True when a usable Edge WebView2 runtime is installed.
 
-    Used only for diagnostics. MailDaan normally uses the Fixed Version
-    runtime bundled inside the application folder; this checks whether any
-    system-installed Evergreen runtime is also present.
+    MailDaan uses the Microsoft Edge WebView2 Evergreen Runtime that is
+    preinstalled on Windows 11 and distributed to Windows 10 through
+    Windows Update. This probes Microsoft's documented Evergreen registry
+    locations (per-machine and per-user installs) and, as a fallback that
+    also recognizes less common layouts, the runtime's install folders on
+    disk. Used for startup diagnostics and to refuse running without any
+    usable runtime.
     """
+    import winreg
+
+    client_key = (r"Microsoft\EdgeUpdate\Clients"
+                  "\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}")
+    locations = (
+        # per-machine install, as documented for 64-bit Windows
+        (winreg.HKEY_LOCAL_MACHINE,
+         "SOFTWARE\\WOW6432Node\\" + client_key),
+        # some builds register under the native key as well
+        (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\" + client_key),
+        # per-user install
+        (winreg.HKEY_CURRENT_USER, "Software\\" + client_key),
+    )
+    for root, subkey in locations:
+        try:
+            with winreg.OpenKey(root, subkey) as handle:
+                version, _ = winreg.QueryValueEx(handle, "pv")
+        except OSError:
+            continue
+        if _version_greater_than_zero(str(version)):
+            return True
+
+    # Fallback: look for the runtime binaries themselves (covers layouts
+    # that do not expose the documented registry key).
     pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
     pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
@@ -990,20 +1017,30 @@ def webview2_runtime_present():
     return False
 
 
-def configure_webview2_runtime():
-    """Point pywebview and the WebView2 loader at the bundled runtime.
+def _version_greater_than_zero(version):
+    """Microsoft's documented Evergreen test: `pv` > "0.0.0.0" means installed."""
+    try:
+        parts = [int(part) for part in str(version).strip().split(".")[:4]]
+    except ValueError:
+        return False
+    return any(part > 0 for part in parts)
 
-    MailDaan ships the official Microsoft WebView2 Fixed Version Runtime
-    inside the application folder, so it never depends on a registered
-    system-installed Evergreen runtime. Must run before webview.start():
-    pywebview evaluates WEBVIEW2_RUNTIME_PATH once while loading its
-    Windows backend.
+
+def configure_webview2_runtime():
+    """Point pywebview and the WebView2 loader at a bundled runtime, if any.
+
+    MailDaan normally runs on the system-installed Microsoft Edge WebView2
+    Evergreen Runtime (preinstalled on Windows 11, distributed to Windows 10
+    via Windows Update, and installed on demand by setup). If a Fixed Version
+    runtime folder is present inside the application folder, it takes
+    precedence. Must run before webview.start(): pywebview evaluates
+    WEBVIEW2_RUNTIME_PATH once while loading its Windows backend.
     """
     runtime_dir = config.get_webview2_runtime_dir()
     if not runtime_dir:
-        logger.warning(
-            "bundled WebView2 Fixed Version runtime not found under %s; "
-            "falling back to any system-installed runtime",
+        logger.info(
+            "no bundled WebView2 runtime found under %s; MailDaan will use "
+            "the system-installed Evergreen runtime",
             os.path.join(config._packaged_base(), "webview2_runtime"))
         return
     # Microsoft's documented variable for the Fixed Version runtime folder.
@@ -1012,6 +1049,27 @@ def configure_webview2_runtime():
     # CoreWebView2CreationProperties.BrowserExecutableFolder.
     webview.settings["WEBVIEW2_RUNTIME_PATH"] = runtime_dir
     logger.info("using bundled WebView2 Fixed Version runtime: %s", runtime_dir)
+
+
+def ensure_webview2_runtime_available(lang=None):
+    """Refuse to start when no usable WebView2 runtime is installed.
+
+    pywebview's Windows backend silently falls back to the long-deprecated
+    MSHTML (Trident/IE11) engine when it cannot detect a WebView2 runtime.
+    That would render MailDaan's Persian RTL interface incorrectly and
+    without any of the Chromium features the frontend relies on, so fail
+    loudly with the localized message instead of starting a broken window.
+    """
+    if config.get_webview2_runtime_dir():
+        return  # a Fixed Version runtime is bundled with this build
+    if webview2_runtime_present():
+        return  # the system Evergreen runtime is available
+    logger.error(
+        "no usable WebView2 runtime was found (neither a bundled runtime "
+        "nor a system-installed Evergreen runtime); refusing to fall back "
+        "to the legacy MSHTML engine")
+    show_startup_error(lang, "webview2Missing")
+    sys.exit(1)
 
 
 def start_frontend_watchdog(api, timeout=30):
@@ -1087,9 +1145,10 @@ def main():
     logger.info("MailDaan %s starting", config.APP_VERSION)
     settings = config.load_settings()
     configure_webview2_runtime()
-    logger.info("webview2 runtime: bundled=%s, system files present=%s",
+    logger.info("webview2 runtime: bundled=%s, system evergreen present=%s",
                 webview.settings.get("WEBVIEW2_RUNTIME_PATH") or "(none)",
                 webview2_runtime_present())
+    ensure_webview2_runtime_available(settings.get("language"))
 
     icon_path = os.path.join(config.get_asset_dir(), "maildaan.ico")
     if not os.path.exists(icon_path):

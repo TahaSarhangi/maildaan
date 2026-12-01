@@ -1,0 +1,47 @@
+MailDaan offline setup — Microsoft runtime prerequisites
+========================================================
+
+This installer is completely self-contained: it needs NO internet
+connection on any supported Windows 10/11 computer.
+
+It embeds the official Microsoft redistributables MailDaan needs:
+
+1. Microsoft Edge WebView2 Evergreen Runtime — Standalone Installer
+   (x64), Microsoft Corporation. Setup checks whether the Evergreen
+   Runtime is already installed (it is preinstalled on Windows 11 and on
+   most Windows 10 devices). If it is present, nothing is installed:
+   setup simply continues. Only when it is missing does setup run the
+   embedded Standalone Installer, which installs the runtime from this
+   package without any download.
+
+   The runtime is a shared system component: Windows keeps it up to date
+   automatically, other applications can use it too, and uninstalling
+   MailDaan deliberately leaves it in place.
+
+   The Microsoft Edge WebView2 Runtime is licensed by Microsoft
+   Corporation. License terms and privacy information:
+   https://learn.microsoft.com/microsoft-edge/webview2/ and
+   https://www.microsoft.com/servicesagreement/
+
+2. Microsoft .NET Framework 4.6.2 (offline redistributable), if present
+   in this build. The .NET Framework is required by the Python for .NET
+   (pythonnet) runtime that MailDaan uses for its desktop window. The
+   .NET Framework 4.6.2 or later is included as part of every supported
+   version of Windows 10 and Windows 11, so this redistributable is only
+   used when it is genuinely missing. If your administrator has removed
+   it from Windows, restore it through Windows Update before running this
+   installer; this package does not download it.
+
+   Microsoft .NET Framework license terms:
+   https://dotnet.microsoft.com/dotnet-framework-license
+
+MailDaan itself is licensed under the MIT License (see the LICENSE file
+installed next to this notice). The bundled Vazirmatn font is licensed
+under the SIL Open Font License 1.1 (see the third-party-licenses folder).
+
+After installation, MailDaan needs no network connection to browse,
+search or export an existing email archive.
+
+---
+MailDaan - offline email archive and explorer - Titanium
+https://github.com/TahaSarhangi/maildaan

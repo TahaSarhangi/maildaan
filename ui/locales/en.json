@@ -437,6 +437,7 @@
     "savedToFile": "Saved to:",
     "saveFailed": "Could not save the file.",
     "startupFailed": "MailDaan could not start its window. The cause was recorded in the MailDaan log folder. Please restart MailDaan; if the problem persists, reinstall it.",
+    "webview2Missing": "MailDaan cannot start because the Microsoft Edge WebView2 Runtime is not installed on this computer. Please install it from Microsoft (it is free), or reinstall MailDaan: the MailDaan installer sets the runtime up automatically. The cause was recorded in the MailDaan log folder.",
     "internalError": "This operation could not be completed. The cause was recorded in the MailDaan log folder.",
     "seconds": "s",
     "messagesPerSecond": "msg/s",

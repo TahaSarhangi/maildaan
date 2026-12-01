@@ -1,0 +1,99 @@
+MailDaan Full Offline Installer — how to install
+=================================================
+
+This archive contains everything MailDaan needs on a computer with no
+internet connection:
+
+  MailDaan-Setup-<version>-offline.exe      the installer (run this)
+  MailDaan-Setup-<version>-offline.exe.sha256  its SHA-256 checksum
+  OFFLINE-INSTALL.txt                        this file
+
+How to install
+--------------
+1. (Recommended) Verify the installer before running it, for example in
+   PowerShell:
+
+       Get-FileHash MailDaan-Setup-<version>-offline.exe -Algorithm SHA256
+       Get-Content MailDaan-Setup-<version>-offline.exe.sha256
+
+   The two SHA-256 values must match. The installer also checks its own
+   embedded Microsoft packages, so a damaged or modified copy always
+   refuses to continue.
+
+2. Run MailDaan-Setup-<version>-offline.exe. Windows asks for
+   administrator permission, as for any installation into Program Files.
+
+3. If the Microsoft Edge WebView2 Evergreen Runtime is not installed on
+   this computer, setup installs it now from inside this archive — no
+   download, no internet connection. On Windows 11 and on most Windows 10
+   computers the runtime is already present, so this step is skipped.
+
+4. Follow the remaining steps of the installer. Your email archive,
+   accounts and settings under %LOCALAPPDATA%\MailDaan are never touched.
+
+Notes
+-----
+- The Evergreen Runtime is a shared system component owned by Microsoft:
+  Windows keeps it up to date automatically, and uninstalling MailDaan
+  leaves it in place for other applications.
+- The .NET Framework 4.6.2 or later is part of every supported version of
+  Windows 10 and Windows 11. If an administrator has removed it, restore
+  it through Windows Update before installing MailDaan; this package does
+  not download it.
+- The application inside this archive is identical to the smaller Standard
+  Installer on the MailDaan releases page. Only the way the Microsoft
+  WebView2 runtime is delivered differs.
+- After installation, browsing, searching and exporting an existing email
+  archive works with no network connection at all.
+
+---
+MailDaan - offline email archive and explorer - Titanium
+https://github.com/TahaSarhangi/maildaan
+
+----------------------------------------- Persian / فارسی
+
+نصب‌کنندهٔ کامل آفلاین میل‌دان — راهنمای نصب
+=============================================
+
+این بسته همهٔ پیش‌نیازهای میل‌دان را برای رایانه‌ای بدون اتصال به اینترنت
+در خود دارد:
+
+  MailDaan-Setup-<version>-offline.exe          فایل نصب‌کننده (این را اجرا کنید)
+  MailDaan-Setup-<version>-offline.exe.sha256   کد تأیید SHA-256 آن
+  OFFLINE-INSTALL.txt                            همین پرونده
+
+روش نصب
+--------
+۱. (پیشنهاد می‌شود) پیش از اجرا، درستی فایل نصب‌کننده را بررسی کنید،
+   مثلاً در PowerShell:
+
+       Get-FileHash MailDaan-Setup-<version>-offline.exe -Algorithm SHA256
+       Get-Content MailDaan-Setup-<version>-offline.exe.sha256
+
+   دو مقدار SHA-256 باید یکسان باشند. نصب‌کننده همچنین بسته‌های مایکروسافتِ
+   درون خود را بررسی می‌کند، پس هر نسخهٔ تغییر یافته یا آسیب‌دیده از ادامه
+   امتناع می‌کند.
+
+۲. فایل MailDaan-Setup-<version>-offline.exe را اجرا کنید. ویندوز مانند هر
+   نصبی در Program Files، اجازهٔ مدیر را درخواست می‌کند.
+
+۳. اگر «Microsoft Edge WebView2 Evergreen Runtime» روی این رایانه نصب نباشد،
+   نصب‌کننده آن را از داخل همین بسته و بدون هیچ دانلودی نصب می‌کند. در
+   ویندوز ۱۱ و اکثر رایانه‌های ویندوز ۱۰ این زمان‌اجرا از قبل موجود است و
+   این مرحله انجام نمی‌شود.
+
+۴. مراحل نصب را ادامه دهید. بایگانی ایمیل، حساب‌ها و تنظیمات شما در
+   %LOCALAPPDATA%\MailDaan هرگز تغییر نمی‌کنند.
+
+نکات
+-----
+- این زمان‌اجرا یک مؤلفهٔ مشترکِ متعلق به مایکروسافت است: ویندوز آن را به‌طور
+  خودکار به‌روز می‌کند و حذف کردن میل‌دان، آن را برای کاربردهای دیگر نگه
+  می‌دارد.
+- «.NET Framework 4.6.2» یا جدیدتر بخشی از همهٔ نسخه‌های پشتیبانی‌شدهٔ
+  ویندوز ۱۰ و ۱۱ است. اگر مدیر سامانه آن را حذف کرده، پیش از نصب میل‌دان
+  آن را از طریق Windows Update بازگردانید؛ این بسته آن را دانلود نمی‌کند.
+- برنامهٔ داخل این بسته با نصب‌کنندهٔ کوچک‌تر Standard در صفحهٔ انتشار میل‌دان
+  یکسان است؛ تنها تفاوت در نحوهٔ ارائهٔ زمان‌اجرای WebView2 مایکروسافت است.
+- پس از نصب، مرور، جستجو و صادرات از یک بایگانی موجود، بدون هیچ اتصال به
+  شبکه امکان‌پذیر است.

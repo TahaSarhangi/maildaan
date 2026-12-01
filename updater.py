@@ -127,12 +127,31 @@ class UpdateManager:
             return {"available": False}
         return {"available": True, "version": self.release.get("tag_name", ""), "notes": (self.release.get("body") or "")[:1200], "url": self.release.get("html_url", ""), "downloaded": bool(self.download_path), "download_error": self.download_error}
 
+    def _expected_asset_names(self):
+        """Canonical release asset names for a given release tag, e.g. v1.4.4.
+
+        One top-level installer (MailDaan-Setup-<version>.exe) plus its
+        matching checksum sidecar; the Full Offline Installer and its
+        checksum are published *inside* the offline ZIP archive so legacy
+        MailDaan versions — which select the first .exe and first checksum
+        asset — can never pick them up by accident.
+        """
+        version = str((self.release or {}).get("tag_name", "")).lstrip("vV")
+        installer = "MailDaan-Setup-%s.exe" % version
+        return installer, installer + ".sha256"
+
     def _asset(self):
         if not self.release:
             return None
         assets = self.release.get("assets") or []
-        installer = next((a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
-        checksum = next((a for a in assets if "sha256" in str(a.get("name", "")).lower() or "checksum" in str(a.get("name", "")).lower()), None)
+        installer_name, checksum_name = self._expected_asset_names()
+        # Select by exact file name (never by GitHub asset order): the
+        # release must publish exactly one top-level installer and one
+        # matching checksum.
+        installer = next((a for a in assets
+                          if str(a.get("name", "")).lower() == installer_name.lower()), None)
+        checksum = next((a for a in assets
+                         if str(a.get("name", "")).lower() == checksum_name.lower()), None)
         expected = None
         if checksum:
             try:
@@ -147,7 +166,10 @@ class UpdateManager:
         if self.downloading:
             return {"ok": True}
         asset = self._asset()
-        if not asset or not asset[0] or not asset[1]:
+        if not asset or not asset[0]:
+            self.download_error = "installer asset not found"
+            return {"error": self.download_error}
+        if not asset[1]:
             self.download_error = "checksum unavailable"
             return {"error": self.download_error}
         self.download_cancel = threading.Event()

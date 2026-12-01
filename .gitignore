@@ -10,7 +10,7 @@ build/
 dist/
 *.spec.bak
 
-# User data — NEVER commit (stored in %LOCALAPPDATA%\MailDaan)
+# User data - NEVER commit (stored in %LOCALAPPDATA%\MailDaan)
 *.db
 *.db-wal
 *.db-shm
@@ -33,26 +33,24 @@ desktop.ini
 .vscode/
 .idea/
 
-# Offline installer build inputs (auto-downloaded by build-installer.ps1)
-# The Microsoft offline runtime redistributables are large and must never be
-# committed; the build verifies their signature and embeds them into
-# dist\MailDaan-Setup-<version>.exe.
+# Microsoft Edge WebView2 Evergreen redistributables (auto-downloaded by
+# build-installer.ps1) are large and must never be committed; the build verifies
+# their signature and embeds them into dist\MailDaan-Setup-<version>.exe.
 tools/*
 !tools/make_icon.py
 installer/prerequisites/*.exe
 installer/prerequisites/*.cab
 installer/prerequisites/manifest.json
-# Extracted WebView2 Fixed Version Runtime (from the .cab above)
+# Legacy: extracted WebView2 Fixed Version Runtime from 1.4.3-era builds.
 webview2_runtime/
 
-# Local Windows Sandbox test harness — internal development tooling,
-# never part of the public project.
+# Local Windows Sandbox test assets (developer-only, not part of the product).
 sandbox-share/
 /sandbox-*.wsb
 
 graphify-out/
 
-# Local AI development tooling (OpenCode / Graphify) — personal developer
+# Local AI development tooling (OpenCode / Graphify) - personal developer
 # environment, not part of the public project.
 .opencode/
 AGENTS.md

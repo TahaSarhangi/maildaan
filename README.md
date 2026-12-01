@@ -8,7 +8,7 @@ search and export your email — **completely offline**.
 **Language:** [English](README.md) · [فارسی (Persian)](README.fa.md)
 
 - **Developer:** Titanium — https://github.com/TahaSarhangi
-- **Version:** 1.4.3
+- **Version:** 1.4.4
 - **License:** MIT (see [LICENSE](LICENSE))
 
 ## Why MailDaan
@@ -17,9 +17,11 @@ Your email stays yours. MailDaan copies your messages into a **local archive on 
 machine** — after that, reading, searching and exporting your email needs **no internet
 connection at all**. There is no cloud, no account on any third-party service.
 
-An internet connection is required **only to download new email** from your IMAP server
-and to check for application updates. Installing the application, and browsing or searching
-an existing archive, never needs one.
+An internet connection is required **only to download new email** from your IMAP server,
+to check for application updates, and — only on machines where the Microsoft Edge WebView2
+Evergreen Runtime is not yet installed — for the one-time runtime setup of the Standard
+installer (the Full Offline Installer needs none). Browsing or searching an existing
+archive never needs one.
 
 ## Main features
 
@@ -92,23 +94,49 @@ an existing archive, never needs one.
 ## Windows compatibility
 
 - **Windows 10 (version 1809 or later)** or **Windows 11**, **64-bit (x64) only**
+- The **Microsoft Edge WebView2 Evergreen Runtime** (free, from Microsoft) must be
+  available. It is preinstalled on Windows 11 and delivered to Windows 10 through
+  Windows Update, so most machines already have it. When it is missing, setup
+  installs it automatically — either from the embedded official Microsoft
+  bootstrapper (Standard installer, one-time download) or from the embedded official
+  Microsoft Standalone Installer (Full Offline installer, no download at all).
 - The Microsoft .NET Framework 4.6.2 runtime used by the desktop window is already part of
-  every supported Windows 10/11 build; the installer verifies this and can install the
-  bundled official offline redistributable automatically if it is ever genuinely missing.
+  every supported Windows 10/11 build; the installer verifies this and reports a clear
+  error if it is ever genuinely missing.
 
-## Completely offline installer
+## Two installers: Standard and Full Offline
 
-`MailDaan-Setup-1.4.3.exe` is a single, fully self-contained setup program:
+MailDaan 1.4.4 ships as **two variants of the same installer**, both signed by the
+same App ID and installing to the same location, so both are interchangeable updates
+of each other:
 
-- It embeds the official **Microsoft Edge WebView2 Fixed Version Runtime (x64)** and uses
-  that private copy, so setup **never installs, downloads or asks for** a system WebView2
-  runtime.
-- It contains the complete application: Python runtime, all native dependencies, UI assets,
-  Vazirmatn fonts, icons and localizations.
-- **No internet connection and no separate downloads are needed at any point** during
-  installation.
-- It installs to `Program Files`, creates Start Menu shortcuts, offers an optional desktop
-  shortcut, registers a standard uninstaller, and **never touches** your archive data.
+### Standard installer (recommended) — `MailDaan-Setup-1.4.4.exe`
+
+- About **17 MB** — the application itself, plus the tiny official Microsoft Edge
+  WebView2 Evergreen Bootstrapper (~2 MB) embedded for the one-time runtime install.
+- Downloads nothing and needs **no internet connection at all** when the Evergreen
+  Runtime is already present (which is the case on Windows 11 and most Windows 10
+  machines, or after any previous MailDaan 1.4.4+ setup).
+- Only when the runtime is genuinely missing, setup runs the embedded Microsoft
+  bootstrapper with your permission and it downloads the matching Evergreen Runtime
+  from Microsoft. If you have no internet connection at all, it says so clearly,
+  changes nothing, and points you to the Full Offline Installer below.
+
+### Full Offline Installer — `MailDaan-Setup-1.4.4-offline.zip`
+
+- A ZIP archive (~296 MB) containing `MailDaan-Setup-1.4.4-offline.exe`, its
+  `MailDaan-Setup-1.4.4-offline.exe.sha256` checksum and `OFFLINE-INSTALL.txt`
+  with short instructions.
+- For machines with **no internet connection or a restricted network**: it embeds
+  the official Microsoft Edge WebView2 Evergreen Standalone Installer (~280 MB),
+  so it installs the runtime and the application with **no download whatsoever**.
+
+Both variants contain the complete application: Python runtime, all native
+dependencies, UI assets, Vazirmatn fonts, icons and localizations; both install to
+`Program Files`, create Start Menu shortcuts, offer an optional desktop shortcut,
+register a standard uninstaller, and **never touch** your archive data. The Evergreen
+Runtime installed by setup is a *shared* Microsoft component (like the one Windows
+Update delivers) and is deliberately **not** removed by MailDaan's uninstaller.
 
 ## Screenshots
 
@@ -122,10 +150,15 @@ These screens were captured in a live environment.
 
 ## Download and install
 
-1. Download **`MailDaan-Setup-1.4.3.exe`** from the
-   [Releases](https://github.com/TahaSarhangi/maildaan/releases) page.
-2. Run it — no internet connection is required. Verify the download anytime against the
-   published `MailDaan-Setup-1.4.3.exe.sha256` checksum file.
+1. Download **`MailDaan-Setup-1.4.4.exe`** (Standard, recommended) from the
+   [Releases](https://github.com/TahaSarhangi/maildaan/releases) page — or, for a machine
+   with no internet connection, **`MailDaan-Setup-1.4.4-offline.zip`** (Full Offline
+   Installer) and unpack it. Verify the download anytime against the published
+   `MailDaan-Setup-1.4.4.exe.sha256` checksum file (the offline archive carries its own
+   checksum inside).
+2. Run it. On a machine where the Microsoft Edge WebView2 Evergreen Runtime is not yet
+   installed, setup installs it for you: the Standard variant downloads it from Microsoft
+   once, the Full Offline variant installs it from its embedded Microsoft installer.
 3. Launch **MailDaan** from the Start Menu (an optional desktop shortcut is offered).
 
 Your archive is stored separately in `%LOCALAPPDATA%\MailDaan` and survives updates and
@@ -151,6 +184,30 @@ uninstallations.
 6. **Create an Excel report** (optional) — open the report dialog, pick the purpose and
    scope (dates, folders, direction, drafts, keyword) and the sheets you want, and
    generate a formatted bilingual workbook with summaries, charts and statistics.
+
+## What's new in 1.4.4
+
+- **A dramatically smaller installer** — MailDaan 1.4.3 shipped one 324 MB setup file
+  because it embedded a complete private copy of the Microsoft Edge WebView2 Runtime
+  inside the application folder. MailDaan 1.4.4 instead runs on the **Microsoft Edge
+  WebView2 Evergreen Runtime**: the free, Microsoft-maintained runtime already
+  preinstalled on Windows 11 and delivered to Windows 10 through Windows Update. The
+  Standard installer is now **about 17 MB — 95% smaller** — and your installed
+  MailDaan now takes up about 35 MB of disk space instead of over 1 GB.
+- **Two installers instead of one** — the **Standard installer** (`MailDaan-Setup-1.4.4.exe`,
+  recommended) works offline whenever the Evergreen Runtime is already present and, when it
+  is missing, downloads it once from Microsoft using the embedded official bootstrapper.
+  The **Full Offline Installer** (`MailDaan-Setup-1.4.4-offline.zip`) is for machines with
+  no internet connection or a restricted network: it embeds Microsoft's official Standalone
+  Installer and needs no download at any point. Both install to the same location with the
+  same settings and user data, a missing runtime is always reported with clear guidance,
+  and an interrupted or failed setup never damages an existing installation. Existing
+  users update through the same built-in update manager as before.
+- **No legacy engine fallback** — if no usable WebView2 runtime can be found, MailDaan now
+  refuses to start and says so in Persian and English, instead of silently opening a
+  broken window on the deprecated MSHTML (Internet Explorer) engine. The Evergreen
+  Runtime is a shared Microsoft component; uninstalling MailDaan intentionally leaves it
+  in place for other applications, exactly as Microsoft's own products do.
 
 ## What's new in 1.4.3
 
@@ -321,10 +378,10 @@ python -m pip install -r requirements.txt
 run-dev.bat
 ```
 
-Requires Python 3.11+ on Windows. To build the executable and the fully offline installer,
-run `build.bat` then `build-installer.bat` (see
-[build the fully offline installer](#completely-offline-installer) above and
-`installer/prerequisites/README.txt`).
+Requires Python 3.11+ on Windows. To build the executable and the Standard installer,
+run `build.bat` then `build-installer.bat` (or `build-installer.bat -Variant offline`
+for the Full Offline Installer; see [the two installer variants](#two-installers-standard-and-full-offline)
+above and `installer/prerequisites/README.txt`).
 
 ## Third-party licenses and attribution
 
@@ -334,8 +391,9 @@ MailDaan is licensed under the **MIT License** — see [LICENSE](LICENSE).
   the SIL Open Font License 1.1 (see [third-party-licenses](third-party-licenses)).
 - **IMAPClient** — BSD 3-Clause · **openpyxl** — MIT · **pywebview** — BSD 3-Clause ·
   **argon2-cffi** — MIT · **RapidFuzz** — MIT.
-- **Microsoft Edge WebView2 Fixed Version Runtime (x64)** — a free Microsoft redistributable
-  bundled inside the application folder for fully offline use, under Microsoft's license
+- **Microsoft Edge WebView2 Evergreen Runtime** — a free Microsoft redistributable. Setup
+  embeds Microsoft's official Evergreen Bootstrapper and/or Standalone Installer and runs
+  them to install the shared system runtime when it is missing, under Microsoft's license
   terms (<https://learn.microsoft.com/microsoft-edge/webview2/>). The official .NET Framework
   offline redistributable may also be embedded; see `installer/PREREQUISITES.txt`.
 

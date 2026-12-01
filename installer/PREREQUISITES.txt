@@ -1,24 +1,30 @@
-MailDaan setup — bundled Microsoft runtime redistributables
-==========================================================
+MailDaan setup — Microsoft runtime prerequisites
+================================================
 
-This setup executable is completely self-contained and works without an
-internet connection. It does not install, download or require any
-system-level WebView2 runtime and never asks you to download one.
+MailDaan displays its window with the Microsoft Edge WebView2 Runtime.
+This summary tells you exactly what this installer does about it.
 
-Besides the MailDaan application it embeds the official Microsoft runtime
-redistributables that MailDaan needs:
+1. Microsoft Edge WebView2 Evergreen Runtime (Microsoft Corporation)
+   Setup checks whether the Evergreen Runtime is already installed
+   (it is preinstalled on Windows 11 and on most Windows 10 devices).
+   If it is present, nothing is downloaded and nothing is installed:
+   setup simply continues.
 
-1. Microsoft Edge WebView2 Runtime — Fixed Version distribution (x64,
-   version printed by the setup log). Microsoft Corporation. Downloaded
-   during the build from the official Microsoft distribution point named on
-   Microsoft's WebView2 download page and bundled inside the application
-   folder (webview2_runtime\). MailDaan uses this private copy of the
-   runtime directly; no system registration is needed or used.
+   If it is missing, setup installs it with the official WebView2
+   Runtime Bootstrapper (~2 MB, Microsoft Corporation), which is embedded
+   in this installer. The bootstrapper downloads the matching runtime
+   from Microsoft's own servers and installs it silently. That one-time
+   step requires an internet connection.
 
-   The Microsoft Edge WebView2 Runtime is licensed by Microsoft
-   Corporation. License terms and privacy information:
-   https://learn.microsoft.com/microsoft-edge/webview2/ and
-   https://www.microsoft.com/servicesagreement/
+   The runtime is a shared system component: Windows keeps it up to date
+   automatically, other applications can use it too, and uninstalling
+   MailDaan deliberately leaves it in place.
+
+   No internet connection? If this computer is offline and the runtime is
+   not installed, please use the Full Offline Installer instead: download
+   "MailDaan-Setup-<version>-offline.zip" from the MailDaan releases page
+   (https://github.com/TahaSarhangi/maildaan/releases). It contains the
+   complete Microsoft runtime and installs with no network connection.
 
 2. Microsoft .NET Framework 4.6.2 (offline redistributable), if present
    in this build. The .NET Framework is required by the Python for .NET
@@ -34,6 +40,9 @@ MailDaan itself is licensed under the MIT License (see the LICENSE file
 installed next to this notice). The bundled Vazirmatn font is licensed
 under the SIL Open Font License 1.1 (see the third-party-licenses folder).
 
+After installation, MailDaan needs no network connection to browse,
+search or export an existing email archive.
+
 ---
-MailDaan (میل‌دان) — offline email archive and explorer — Titanium
+MailDaan - offline email archive and explorer - Titanium
 https://github.com/TahaSarhangi/maildaan
