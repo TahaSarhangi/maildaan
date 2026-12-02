@@ -388,7 +388,7 @@ def resolve_scope(scope_cfg: dict) -> dict:
     scope_cfg = scope_cfg or {}
     scope = {
         "folder_ids": scope_cfg.get("folder_ids") or [],
-        "party": None,
+        "party": (str(scope_cfg.get("party") or "").strip() or None),
         "search": (scope_cfg.get("keyword") or "").strip() or None,
     }
     now = dt.datetime.now(dt.timezone.utc)
@@ -1277,5 +1277,359 @@ def build_report(db, options: dict, lang: str, account, path: str) -> dict:
         "incoming": stats["incoming"],
         "outgoing": stats["outgoing"],
         "drafts": stats["drafts"],
+        "sheets": [ws.title for ws in wb.worksheets],
+    }
+
+
+def _activity_label(key, granularity, style):
+    """Localized label of one activity bucket key.
+
+    Persian workbooks use Jalali labels while the rows stay sorted by the
+    Gregorian key, exactly like the report's monthly activity table.
+    """
+    if key is None:
+        return style.tr("undated", "Undated")
+    if granularity == "year":
+        if not style.fa:
+            return key
+        jy, _, _ = gregorian_to_jalali(int(key[:4]), 1, 1)
+        return fa_digits(f"{jy:04d}")
+    if granularity == "month":
+        return month_label(key, style)
+    if not style.fa:
+        return key
+    jy, jm, jd = gregorian_to_jalali(int(key[:4]), int(key[5:7]),
+                                     int(key[8:10]))
+    return fa_digits(f"{jy}/{jm:02d}/{jd:02d}")
+
+
+def _write_analytics_summary(wb, style, payload, scope_label, account_label,
+                             generated):
+    """Summary sheet of the analytics workbook: key metrics, the period
+    comparison and the notes the workspace shows."""
+    t = style.t
+    kpis = payload["kpis"]
+    ws = wb.create_sheet(t.get("sheetSummary", "Executive Summary"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 6
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("subtitle", "Offline email archive analysis"),
+        f"{t.get('account', 'Account')}: {account_label}",
+        f"{t.get('generatedAt', 'Generated')}: {generated}",
+        f"{t.get('scope', 'Scope')}: {scope_label}",
+    ], ncols)
+
+    attachments = payload["attachments"]
+    meta_size, meta_unit, meta_fmt = human_size(
+        attachments.get("metadata_bytes") or 0)
+    stored_size, stored_unit, stored_fmt = human_size(
+        attachments.get("stored_bytes") or 0)
+    metrics = [
+        (t.get("totalMessages", "Total matching messages"), kpis["total"], True),
+        (t.get("incoming", "Incoming"), kpis["incoming"], True),
+        (t.get("outgoing", "Outgoing"), kpis["outgoing"], True),
+        (t.get("drafts", "Drafts"), kpis["drafts"], True),
+        (t.get("undated", "Undated"), kpis["undated"], True),
+        (t.get("uniqueCorrespondents", "Unique correspondents"),
+         payload["unique_correspondents"], True),
+        (t.get("uniqueDomains", "Relevant email domains"),
+         payload["unique_domains"], True),
+        (t.get("attachments", "Attachments"), attachments["attachments"], True),
+        (t.get("attachmentMetadataVolume", "Known attachment metadata volume"),
+         meta_size, True, meta_fmt),
+        (t.get("attachmentDownloadedVolume",
+               "Downloaded attachment payload volume"),
+         stored_size, True, stored_fmt),
+        (t.get("firstMessage", "First message"), kpis["first_date"] or "—",
+         False),
+        (t.get("latestMessage", "Latest message"), kpis["latest_date"] or "—",
+         False),
+    ]
+    row = _section(ws, row, t.get("metricsTitle", "Key metrics"), style, ncols)
+    for label, value, is_number, *fmt in metrics:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number,
+                      num_fmt=(fmt[0] if fmt else "#,##0"))
+
+    comparison = payload.get("comparison") or {}
+    if comparison.get("enabled"):
+        row += 1
+        row = _section(ws, row,
+                       t.get("comparisonTitle", "Period comparison"),
+                       style, ncols)
+        header_row = row
+        _write_header(ws, row, [
+            t.get("metric", "Metric"),
+            t.get("periodCurrent", "Current period"),
+            t.get("periodPrevious", "Previous period"),
+            t.get("periodChange", "Change"),
+            t.get("periodChangePct", "Change %"),
+        ], style)
+        row += 1
+        labels = [
+            ("total", t.get("totalMessages", "Messages")),
+            ("incoming", t.get("incoming", "Incoming")),
+            ("outgoing", t.get("outgoing", "Outgoing")),
+            ("undated", t.get("undated", "Undated")),
+            ("correspondents", t.get("uniqueCorrespondents",
+                                     "Unique correspondents")),
+            ("domains", t.get("uniqueDomains", "Relevant email domains")),
+        ]
+        current, previous = comparison["current"], comparison["previous"]
+        changes = comparison["changes"]
+        for key, label in labels:
+            _value_cell(ws, row, 1, label, style, bold=True)
+            _value_cell(ws, row, 2, current.get(key, 0), style,
+                        num=True, center=True)
+            _value_cell(ws, row, 3, previous.get(key, 0), style,
+                        num=True, center=True)
+            change = changes.get(key) or {}
+            delta = change.get("delta", 0)
+            _value_cell(ws, row, 4, f"{delta:+d}" if delta else "0",
+                        style, center=True)
+            percent = change.get("percent")
+            _value_cell(ws, row, 5,
+                        "—" if percent is None else f"{percent:+.1f}%",
+                        style, center=True)
+            row += 1
+        _value_cell(ws, row, 1,
+                    f"{t.get('periodCurrent', 'Current period')}: "
+                    f"{comparison['current_period'][0]} – "
+                    f"{comparison['current_period'][1]}    "
+                    f"{t.get('periodPrevious', 'Previous period')}: "
+                    f"{comparison['previous_period'][0]} – "
+                    f"{comparison['previous_period'][1]}", style)
+        row += 1
+        del header_row
+
+    row += 1
+    row = _section(ws, row, t.get("infoNotes", "Notes"), style, ncols)
+    notes = [t.get("duplicateNote", ""),
+             t.get("noteDraft", "")]
+    if kpis["undated"]:
+        notes.append(t.get("noteUndated", ""))
+    if kpis["incomplete"]:
+        notes.append(t.get("noteIncomplete",
+                           "Some messages of this scope were archived without "
+                           "full metadata; their attachment data may be missing "
+                           "even though the original email had attachments."))
+    notes.append(t.get("noteProvider", ""))
+    for note in notes:
+        if not note:
+            continue
+        ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                       end_column=ncols)
+        cell = ws.cell(row=row, column=1, value="• " + note)
+        cell.font = style.base
+        cell.alignment = Alignment(horizontal=style.text_align,
+                                   vertical="top", wrap_text=True)
+        ws.row_dimensions[row].height = 26
+        row += 1
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_analytics_activity(wb, style, payload):
+    """Activity sheet: one row per bucket, incoming/outgoing/drafts/total,
+    plus a final undated row so the column totals reconcile."""
+    t = style.t
+    activity = payload["activity"]
+    granularity = payload["granularity"]
+    title = (t.get("activityDaily", "Daily activity")
+             if granularity == "day" else
+             t.get("activityMonthly", "Monthly activity")
+             if granularity == "month" else
+             t.get("activityYearly", "Yearly activity"))
+    with_drafts = bool((payload.get("scope") or {}).get("include_drafts"))
+    ws = wb.create_sheet(t.get("sheetActivity", "Activity"))
+    headers = [title, t.get("monthIncoming", "Incoming"),
+               t.get("monthOutgoing", "Outgoing")]
+    if with_drafts:
+        headers.append(t.get("drafts", "Drafts"))
+    headers.append(t.get("messagesCol", "Messages"))
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    for entry in activity["rows"]:
+        _value_cell(ws, row, 1,
+                    _activity_label(entry["bucket"], granularity, style),
+                    style, ltr=not style.fa)
+        _value_cell(ws, row, 2, entry["incoming"], style, num=True, center=True)
+        _value_cell(ws, row, 3, entry["outgoing"], style, num=True, center=True)
+        col = 4
+        if with_drafts:
+            _value_cell(ws, row, 4, entry["drafts"], style, num=True,
+                        center=True)
+            col = 5
+        _value_cell(ws, row, col, entry["total"], style, num=True, center=True)
+        row += 1
+    if activity["undated"]:
+        _value_cell(ws, row, 1, style.tr("undated", "Undated"), style,
+                    ltr=not style.fa)
+        _value_cell(ws, row, 2, 0, style, num=True, center=True)
+        _value_cell(ws, row, 3, 0, style, num=True, center=True)
+        col = 4
+        if with_drafts:
+            _value_cell(ws, row, 4, 0, style, num=True, center=True)
+            col = 5
+        _value_cell(ws, row, col, activity["undated"], style, num=True,
+                    center=True)
+        row += 1
+    widths = [28, 16, 16, 16, 16] if with_drafts else [28, 16, 16, 16]
+    _finish_table(ws, row - 1, len(headers), style, widths)
+    return ws
+
+
+def _write_analytics_correspondents(wb, style, payload):
+    """Correspondents sheet of the analytics workbook (report layout)."""
+    t = style.t
+    ws = wb.create_sheet(t.get("sheetContacts", "Contacts"))
+    headers = [t.get("name", "Name"), t.get("email", "Email address"),
+               t.get("domain", "Domain"), t.get("messagesCount", "Messages"),
+               t.get("incomingCount", "Incoming"),
+               t.get("outgoingCount", "Outgoing"),
+               t.get("firstSeen", "First message"),
+               t.get("lastSeen", "Last message")]
+    widths = [28, 34, 24, 12, 12, 12, 20, 20]
+    if style.fa:
+        headers = [t.get("name", "Name"), t.get("email", "Email address"),
+                   t.get("domain", "Domain"), t.get("messagesCount", "Messages"),
+                   t.get("incomingCount", "Incoming"),
+                   t.get("outgoingCount", "Outgoing"),
+                   t.get("firstSeen", "First message"),
+                   t.get("dateGreg", "Gregorian date"),
+                   t.get("lastSeen", "Last message"),
+                   t.get("dateGreg", "Gregorian date")]
+        widths = [28, 34, 24, 12, 12, 12, 19, 18, 19, 18]
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    for contact in payload["correspondents"]:
+        _value_cell(ws, row, 1, contact.get("display_name")
+                    or t.get("noName", "(no display name)"), style)
+        _value_cell(ws, row, 2, contact.get("email") or "", style, ltr=True)
+        _value_cell(ws, row, 3, contact.get("domain") or "", style, ltr=True)
+        _value_cell(ws, row, 4, contact.get("messages") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 5, contact.get("incoming") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 6, contact.get("outgoing") or 0, style,
+                    num=True, center=True)
+        if style.fa:
+            _value_cell(ws, row, 7, jalali_text(contact.get("first_seen")),
+                        style, ltr=True)
+            _value_cell(ws, row, 8, contact.get("first_seen") or "", style,
+                        date=True)
+            _value_cell(ws, row, 9, jalali_text(contact.get("last_seen")),
+                        style, ltr=True)
+            _value_cell(ws, row, 10, contact.get("last_seen") or "", style,
+                        date=True)
+        else:
+            _value_cell(ws, row, 7, contact.get("first_seen") or "", style,
+                        date=True)
+            _value_cell(ws, row, 8, contact.get("last_seen") or "", style,
+                        date=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths)
+    if style.fa:
+        for col_idx in (8, 10):
+            ws.column_dimensions[get_column_letter(col_idx)].hidden = True
+    return ws
+
+
+def _write_analytics_domains(wb, style, payload):
+    """Domains sheet of the analytics workbook (report layout, with the
+    confirmed-organization classification)."""
+    t = style.t
+    ws = wb.create_sheet(t.get("sheetDomains", "Email Domains"))
+    headers = [t.get("domain", "Domain"), t.get("domainType", "Domain type"),
+               t.get("uniqueCorrespondents", "Contacts"),
+               t.get("messagesCount", "Messages"),
+               t.get("firstSeen", "First message"),
+               t.get("lastSeen", "Last message")]
+    widths = [30, 28, 14, 14, 20, 20]
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    provider_label = t.get("providerPublic", "Public email provider")
+    custom_label = t.get("providerCustom", "Custom domain")
+    org_label = t.get("confirmedOrg", "Organization domain (directory)")
+    for domain in payload["domains"]:
+        domain_type = (provider_label if domain.get("is_public_provider")
+                       else org_label if domain.get("is_organization")
+                       else custom_label)
+        _value_cell(ws, row, 1, domain.get("domain") or "", style, ltr=True)
+        _value_cell(ws, row, 2, domain_type, style)
+        _value_cell(ws, row, 3, domain.get("contacts") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 4, domain.get("messages") or 0, style,
+                    num=True, center=True)
+        if style.fa:
+            _value_cell(ws, row, 5, jalali_text(domain.get("first_seen")),
+                        style, ltr=True)
+            _value_cell(ws, row, 6, jalali_text(domain.get("last_seen")),
+                        style, ltr=True)
+        else:
+            _value_cell(ws, row, 5, domain.get("first_seen") or "", style,
+                        date=True)
+            _value_cell(ws, row, 6, domain.get("last_seen") or "", style,
+                        date=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths)
+    return ws
+
+
+def build_analytics_report(payload, lang, account, path) -> dict:
+    """Create the analytics Excel workbook at `path`. Returns a summary.
+
+    Reuses the report worksheet helpers, style system and scope wording;
+    the numbers are the analytics payload itself — computed once by SQLite
+    aggregation — so the workbook can never disagree with the workspace.
+    """
+    payload = payload or {}
+    style = Style(lang)
+    t = style.t
+    cfg = payload.get("scope") or {}
+    kpis = payload.get("kpis") or {}
+    locale = load_locale(lang)
+    scope_label = scope_description(cfg, locale, account)
+    if cfg.get("party"):
+        scope_label += f" • {t.get('party', 'Correspondent')}: {cfg['party']}"
+    if cfg.get("domain"):
+        scope_label += f" • {t.get('domain', 'Domain')}: {cfg['domain']}"
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    _write_analytics_summary(
+        wb, style, payload, scope_label,
+        (account or {}).get("display_name") or (account or {}).get("email")
+        or "",
+        (jalali_text(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+         if style.fa else dt.datetime.now().strftime("%Y-%m-%d %H:%M")))
+    _write_analytics_activity(wb, style, payload)
+    _write_analytics_correspondents(wb, style, payload)
+    _write_analytics_domains(wb, style, payload)
+
+    if kpis.get("total") == 0:
+        ws = wb.create_sheet(t.get("noData", "No data")[:31])
+        ws.sheet_view.rightToLeft = style.rtl
+        cell = ws.cell(row=1, column=1, value=t.get("noData", "No data"))
+        cell.font = style.title
+        cell.alignment = Alignment(horizontal=style.text_align)
+
+    wb.save(path)
+    return {
+        "path": path,
+        "messages": kpis.get("total") or 0,
+        "contacts": payload.get("unique_correspondents") or 0,
+        "domains": payload.get("unique_domains") or 0,
+        "attachments": (payload.get("attachments") or {}).get("attachments") or 0,
+        "incoming": kpis.get("incoming") or 0,
+        "outgoing": kpis.get("outgoing") or 0,
+        "drafts": kpis.get("drafts") or 0,
         "sheets": [ws.title for ws in wb.worksheets],
     }

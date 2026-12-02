@@ -12,6 +12,7 @@
     <symbol id="i-logo" viewBox="0 0 24 24"><path d="M2.5 7.5 12 13l9.5-5.5"/><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="M2.5 7.5V19a2 2 0 0 0 2 2h3l4-4"/></symbol>
     <symbol id="i-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></symbol>
     <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
     <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></symbol>
@@ -26,6 +27,7 @@
     <symbol id="i-exit" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5M21 12H9"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
     <symbol id="i-filter" viewBox="0 0 24 24"><path d="M22 3H2l8 9.46V19l4 2v-8.54L22 3z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
     <symbol id="i-sort" viewBox="0 0 24 24"><path d="M3 6h18M6 12h12M10 18h4"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></symbol>
@@ -68,6 +70,10 @@
           <button class="sidebar-link nav-item" id="navArchive">
             <svg class="ic"><use href="#i-archive"/></svg>
             <span data-i18n="nav.archive">Archive</span>
+          </button>
+          <button class="sidebar-link nav-item" id="navAnalytics">
+            <svg class="ic"><use href="#i-chart"/></svg>
+            <span data-i18n="nav.analytics">Analytics</span>
           </button>
           <button class="sidebar-link nav-item" id="navSync">
             <svg class="ic"><use href="#i-sync"/></svg>
@@ -239,6 +245,9 @@
                 </select>
               </div>
               <div id="selectionBar" class="selection-bar hidden"></div>
+              <!-- Analytics drill-down context: the exact message set behind
+                   one analytics figure, with one click back to analytics. -->
+              <div id="drillBar" class="drill-bar hidden"></div>
               <div id="filterPanel" class="filter-panel hidden">
                 <label class="filter-field"><span data-i18n="filters.folder">Folder</span>
                   <select id="filterFolder" class="select"></select></label>
@@ -264,6 +273,129 @@
                 <p data-i18n="empty.selectMessage">Select a message to read it</p>
               </div>
               <div class="detail-scroll hidden" id="detailContent"></div>
+            </div>
+          </section>
+
+          <!-- Analytics workspace: KPIs, trends and rankings of one shared
+               scope, computed entirely by the archive database. -->
+          <section id="screenAnalytics" class="analytics-view hidden">
+            <div class="analytics-wrap">
+              <!-- Global filter toolbar: one shared scope for every figure. -->
+              <div class="card analytics-toolbar">
+                <div class="an-toolbar-row">
+                  <label class="filter-field"><span data-i18n="analytics.period">Period</span>
+                    <select id="anRange" class="select">
+                      <option value="all" data-i18n="analytics.rangeAll">All time</option>
+                      <option value="30d" data-i18n="analytics.range30">Last 30 days</option>
+                      <option value="year" data-i18n="analytics.rangeYear">Last year</option>
+                      <option value="custom" data-i18n="analytics.rangeCustom">Custom dates</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="filters.dateFrom">Date from</span>
+                    <input type="date" id="anFrom" class="select"></label>
+                  <label class="filter-field"><span data-i18n="filters.dateTo">Date to</span>
+                    <input type="date" id="anTo" class="select"></label>
+                  <label class="filter-field"><span data-i18n="analytics.direction">Direction</span>
+                    <select id="anDirection" class="select">
+                      <option value="both" data-i18n="analytics.dirBoth">Incoming and outgoing</option>
+                      <option value="incoming" data-i18n="analytics.dirIncoming">Incoming only</option>
+                      <option value="outgoing" data-i18n="analytics.dirOutgoing">Outgoing only</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="analytics.drafts">Drafts</span>
+                    <select id="anDrafts" class="select">
+                      <option value="0" data-i18n="analytics.draftsExcluded">Excluded</option>
+                      <option value="1" data-i18n="analytics.draftsIncluded">Included</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="analytics.topN">Top entries</span>
+                    <select id="anLimit" class="select">
+                      <option value="5">5</option>
+                      <option value="10" selected>10</option>
+                      <option value="20">20</option>
+                      <option value="50">50</option>
+                    </select></label>
+                  <div class="filter-actions an-toolbar-actions">
+                    <button class="btn btn-primary small" id="anApply" data-i18n="filters.apply">Apply</button>
+                    <button class="btn small" id="anReset" data-i18n="filters.reset">Reset</button>
+                    <button class="btn small" id="anMore" data-i18n="analytics.moreFilters">More filters</button>
+                    <button class="btn small" id="anExport">
+                      <svg class="ic"><use href="#i-sheet"/></svg>
+                      <span data-i18n="analytics.exportExcel">Export workbook</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="anMorePanel" class="an-toolbar-row hidden">
+                  <label class="filter-field an-folders"><span data-i18n="analytics.folders">Folders</span>
+                    <select id="anFolders" class="select" multiple size="4"></select></label>
+                  <label class="filter-field"><span data-i18n="filters.party">Sender or recipient</span>
+                    <input type="text" id="anParty" class="select"
+                           data-i18n-ph="filters.partyPlaceholder" placeholder="Name or email address…"></label>
+                  <label class="filter-field"><span data-i18n="analytics.domain">Email domain</span>
+                    <input type="text" id="anDomain" class="select" dir="ltr"
+                           data-i18n-ph="analytics.domainPlaceholder" placeholder="example.com"></label>
+                  <label class="filter-field"><span data-i18n="analytics.keyword">Keyword</span>
+                    <input type="text" id="anKeyword" class="select"
+                           data-i18n-ph="analytics.keywordPlaceholder" placeholder="Search the archive…"></label>
+                </div>
+              </div>
+
+              <div id="anStatus" class="an-status"></div>
+              <div id="anBody" class="an-body">
+                <div id="anEmpty" class="an-empty hidden"></div>
+                <div id="anContent" class="an-content">
+                  <div id="anKpis" class="an-kpis"></div>
+                  <div id="anComparison" class="card an-comparison hidden"></div>
+                  <div class="an-charts">
+                  <div class="card an-chart-card an-chart-wide">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.activityTitle">Correspondence activity</h2>
+                      <span class="an-chart-tools">
+                        <select id="anGranularity" class="select an-granularity"
+                                data-i18n-title="analytics.granularity" title="Bucket size">
+                          <option value="auto" data-i18n="analytics.granAuto">Auto</option>
+                          <option value="day" data-i18n="analytics.granDay">Daily</option>
+                          <option value="month" data-i18n="analytics.granMonth">Monthly</option>
+                          <option value="year" data-i18n="analytics.granYear">Yearly</option>
+                        </select>
+                        <button class="btn btn-ghost small an-save-img" data-chart="activity"
+                                data-i18n-title="analytics.saveImage" title="Save as PNG">
+                          <svg class="ic"><use href="#i-download"/></svg>
+                        </button>
+                      </span>
+                    </div>
+                    <div id="anActivitySub" class="an-chart-sub"></div>
+                    <div id="chartActivity" class="an-chart an-chart-tall"></div>
+                  </div>
+                  <div class="card an-chart-card">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.directionTitle">Incoming / outgoing</h2>
+                      <button class="btn btn-ghost small an-save-img" data-chart="direction"
+                              data-i18n-title="analytics.saveImage" title="Save as PNG">
+                        <svg class="ic"><use href="#i-download"/></svg>
+                      </button>
+                    </div>
+                    <div id="chartDirection" class="an-chart"></div>
+                  </div>
+                  <div class="card an-chart-card">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.correspondentsTitle">Top correspondents</h2>
+                      <button class="btn btn-ghost small an-save-img" data-chart="correspondents"
+                              data-i18n-title="analytics.saveImage" title="Save as PNG">
+                        <svg class="ic"><use href="#i-download"/></svg>
+                      </button>
+                    </div>
+                    <div id="chartCorrespondents" class="an-chart"></div>
+                  </div>
+                  <div class="card an-chart-card">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.domainsTitle">Top email domains</h2>
+                      <button class="btn btn-ghost small an-save-img" data-chart="domains"
+                              data-i18n-title="analytics.saveImage" title="Save as PNG">
+                        <svg class="ic"><use href="#i-download"/></svg>
+                      </button>
+                    </div>
+                    <div id="chartDomains" class="an-chart"></div>
+                  </div>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -460,6 +592,9 @@
     <div class="modal-card" id="modalCard"></div>
   </div>
   <div id="toastRoot" class="toast-root" aria-live="polite" aria-atomic="false"></div>
+  <!-- Locally bundled ECharts 6.1.0 (Apache License 2.0): no remote runtime
+       dependency, the charts render fully offline. -->
+  <script src="echarts/echarts.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

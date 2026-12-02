@@ -699,8 +699,17 @@ class ArchiveDB:
                    FROM folders f ORDER BY f.imap_name COLLATE NOCASE""").fetchall()
             return [dict(r) for r in rows]
 
-    def _build_where(self, filters: dict, search_fragment=None):
+    def _build_where(self, filters: dict, search_fragment=None,
+                     own_addresses=None):
         clauses, params = [], []
+        if filters.get("folder_ids"):
+            ids = [int(f) for f in filters["folder_ids"] if f]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                clauses.append(
+                    "m.id IN (SELECT message_id FROM message_folders "
+                    f"WHERE folder_id IN ({marks}))")
+                params.extend(ids)
         if filters.get("folder_id"):
             clauses.append("m.id IN (SELECT message_id FROM message_folders WHERE folder_id=?)")
             params.append(int(filters["folder_id"]))
@@ -725,6 +734,68 @@ class ArchiveDB:
             like = f"%{norm.replace('%', '\\%')}%"
             clauses.append("m.search_norm LIKE ? ESCAPE '\\'")
             params.append(like)
+        # Analytics drill-down predicates. They describe the exact message
+        # set behind one analytics number and are never set by the ordinary
+        # archive controls. Direction-aware predicates need the account's own
+        # addresses to reuse the report direction definition.
+        if (filters.get("direction") or filters.get("contact_email") or
+                filters.get("external_participants") or
+                filters.get("participant_domain") or
+                filters.get("exclude_drafts")):
+            if own_addresses is None:
+                raise ValueError(
+                    "analytics drill-down filters require the account's "
+                    "own addresses")
+            expr, expr_params = self._direction_expr(own_addresses)
+            own = [str(a).strip().lower()
+                   for a in own_addresses if a]
+            marks = ",".join("?" * len(own))
+            if filters.get("direction") and filters["direction"] != "both":
+                # "both" is the analytics default: every scoped message, so
+                # it adds no restriction (and must not become an = 'both'
+                # predicate, which can never match a computed direction).
+                clauses.append(f"({expr}) = ?")
+                params += expr_params + [filters["direction"]]
+            if filters.get("exclude_drafts"):
+                # The scope behind a "drafts excluded" figure: every scoped
+                # message except the ones living in a drafts folder.
+                clauses.append(f"({expr}) <> 'draft'")
+                params += expr_params
+            if filters.get("contact_email"):
+                email = str(filters["contact_email"]).strip().lower()
+                clauses.append(
+                    "(lower(m.sender_email) = ? OR (EXISTS ("
+                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"lower(r.email) = ?) AND ({expr}) = 'outgoing'))")
+                params += [email, email] + expr_params
+            if filters.get("external_participants"):
+                clauses.append(
+                    f"(instr(m.sender_email, '@') > 0 AND "
+                    f"lower(m.sender_email) NOT IN ({marks}) OR "
+                    f"({expr}) = 'outgoing' AND EXISTS ("
+                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"instr(r.email, '@') > 0 AND lower(r.email) NOT IN ({marks})))")
+                params += own + expr_params + own
+            if filters.get("participant_domain"):
+                domain = str(filters["participant_domain"]).strip().lower()
+                clauses.append(
+                    f"({self._domain_of('m.sender_email')} = ? AND "
+                    f"lower(m.sender_email) NOT IN ({marks}) OR "
+                    f"({expr}) = 'outgoing' AND EXISTS ("
+                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"{self._domain_of('r.email')} = ? AND "
+                    f"lower(r.email) NOT IN ({marks})))")
+                params += [domain] + own + expr_params + [domain] + own
+        # Dateless predicates: neither needs the account's own addresses.
+        if filters.get("undated"):
+            # Exactly the messages the analytics KPIs count as undated: no
+            # parseable stored date (date_ts is written together with the
+            # text date, so its absence is the faithful marker).
+            clauses.append("m.date_ts IS NULL")
+        if filters.get("has_attachment"):
+            clauses.append(
+                "EXISTS (SELECT 1 FROM attachments a "
+                "WHERE a.message_id = m.id)")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
@@ -736,22 +807,23 @@ class ArchiveDB:
         result = search.plan(backend, raw_query, suggest=suggest)
         return result["fragment"], result["suggestion"]
 
-    def count_messages(self, filters: dict) -> int:
-        where, params = self._build_where(filters)
+    def count_messages(self, filters: dict, own_addresses=None) -> int:
+        where, params = self._build_where(filters, own_addresses=own_addresses)
         with self._lock:
             row = self.conn.execute(
                 f"SELECT COUNT(*) AS n FROM messages m {where}", params).fetchone()
             return row["n"] if row else 0
 
     def search_query(self, filters: dict, sort: str = "newest", page: int = 1,
-                     page_size: int = 50):
+                     page_size: int = 50, own_addresses=None):
         """Layered message search: count + page + suggestion in one round."""
         suggestion = None
         fragment = None
         raw = filters.get("search") if isinstance(filters, dict) else None
         if raw and str(raw).strip():
             fragment, suggestion = self._search_fragment(str(raw))
-        where, params = self._build_where(filters, fragment)
+        where, params = self._build_where(filters, fragment,
+                                          own_addresses=own_addresses)
         sort_map = {
             "newest": "m.date_ts DESC NULLS LAST, m.id DESC",
             "oldest": "m.date_ts ASC NULLS LAST, m.id ASC",
@@ -781,8 +853,9 @@ class ArchiveDB:
                 "suggestion": suggestion}
 
     def query_messages(self, filters: dict, sort: str = "newest", page: int = 1,
-                       page_size: int = 50):
-        where, params = self._build_where(filters)
+                       page_size: int = 50, own_addresses=None):
+        where, params = self._build_where(filters,
+                                          own_addresses=own_addresses)
         sort_map = {
             "newest": "m.date_ts DESC NULLS LAST, m.id DESC",
             "oldest": "m.date_ts ASC NULLS LAST, m.id ASC",
@@ -1088,6 +1161,274 @@ class ArchiveDB:
                 f"SELECT message_id, rtype, name, email FROM recipients "
                 f"WHERE message_id IN ({ids}) "
                 f"ORDER BY message_id, rtype, email", list(message_ids)).fetchall()]
+
+    # ------------------------------------------------------------- analytics api
+    #
+    # Scope-driven aggregation for the Analytics workspace. Like the report
+    # API, every number is derived from exactly one configured scope (same
+    # account, date range, folders, party, domain, keyword, direction and
+    # drafts handling). Unlike the report API nothing is ever fetched into
+    # Python: the direction classification of export.message_direction is
+    # translated to SQL and evaluated once, and every figure is computed by
+    # SQLite itself, so archives larger than the report retrieval limit stay
+    # complete without transferring rows to the caller.
+
+    # Folders that hold unsent messages, as SQL: the exact rule of
+    # export._DRAFT_RE ('(^|\.)drafts?$', case-insensitive). SQLite LIKE is
+    # case-insensitive for ASCII, so the patterns reproduce the regex.
+    _DRAFT_FOLDER_SQL = (
+        "(f.imap_name LIKE 'draft' OR f.imap_name LIKE 'drafts' OR "
+        "f.imap_name LIKE '%.draft' OR f.imap_name LIKE '%.drafts' OR "
+        "f.display_name LIKE 'draft' OR f.display_name LIKE 'drafts' OR "
+        "f.display_name LIKE '%.draft' OR f.display_name LIKE '%.drafts')")
+
+    def _direction_expr(self, own_addresses=()):
+        """SQL CASE classifying one message, exactly matching the approved
+        direction definition of the Excel reports (export.message_direction):
+        a message in a drafts folder is a draft, a message sent from one of
+        the account's own addresses is outgoing, everything else incoming."""
+        own = [str(a).strip().lower() for a in (own_addresses or []) if a]
+        draft = ("EXISTS (SELECT 1 FROM message_folders mf JOIN folders f "
+                 "ON f.id = mf.folder_id WHERE mf.message_id = m.id AND "
+                 f"{self._DRAFT_FOLDER_SQL})")
+        if own:
+            marks = ",".join("?" * len(own))
+            outgoing = f"lower(m.sender_email) IN ({marks})"
+            params = list(own)
+        else:
+            # Without own addresses nothing can be outgoing; the classifier
+            # then separates drafts from incoming only.
+            outgoing = "0"
+            params = []
+        expr = (f"CASE WHEN {draft} THEN 'draft' WHEN {outgoing} "
+                "THEN 'outgoing' ELSE 'incoming' END")
+        return expr, params
+
+    @staticmethod
+    def _domain_of(column):
+        """lower() domain part of an email column, '' when there is none."""
+        return f"lower(substr({column}, instr({column}, '@') + 1))"
+
+    def _domain_scope_sql(self):
+        """Messages with at least one participant on one email domain."""
+        return (f"({self._domain_of('m.sender_email')} = ? OR EXISTS ("
+                "SELECT 1 FROM recipients r WHERE r.message_id = m.id AND "
+                f"{self._domain_of('r.email')} = ?))")
+
+    def populate_analytics_scope(self, name, scope, own_addresses=(),
+                                direction="both", include_drafts=False):
+        """Create a per-request temporary table for one analytics scope.
+
+        The table holds every message of the scope once (a message filed in
+        several folders appears exactly once, like the reports deduplicate
+        on content) together with its approved direction, its UTC date and
+        its completeness flag. All analytics aggregates read from it, so the
+        scope — including the drafts/direction handling — is evaluated once
+        instead of per figure. `direction` is 'both', 'incoming' or
+        'outgoing'; 'both' with include_drafts=False keeps the report
+        default (drafts excluded).
+        """
+        expr, expr_params = self._direction_expr(own_addresses)
+        where, where_params = self._report_where(scope)
+        # Predicates on the messages table (m.*) themselves: the report
+        # scope, then the exact domain filter.
+        domain = str(scope.get("domain") or "").strip().lower()
+        inner_clauses = []
+        if domain:
+            inner_clauses.append(self._domain_scope_sql())
+        if inner_clauses:
+            where = ((where + " AND ") if where else "WHERE ") + \
+                " AND ".join(inner_clauses)
+        params = list(expr_params) + list(where_params) + [domain] * (2 if domain else 0)
+        # Predicates on the classified direction of the derived table.
+        outer = []
+        if not include_drafts:
+            outer.append("t.direction <> 'draft'")
+        if direction in ("incoming", "outgoing"):
+            outer.append("t.direction = ?")
+            params.append(direction)
+        filter_sql = ("WHERE " + " AND ".join(outer)) if outer else ""
+        sql = (f'CREATE TEMP TABLE "{name}" AS '
+               "SELECT * FROM ("
+               "SELECT m.id AS message_id, m.date_ts, "
+               "NULLIF(m.date_utc, '') AS date_text, "
+               "m.complete AS complete, "
+               f"({expr}) AS direction "
+               f"FROM messages m {where}) AS t {filter_sql}")
+        with self._lock:
+            self.conn.execute(f'DROP TABLE IF EXISTS temp."{name}"')
+            self.conn.execute(sql, params)
+
+    def analytics_kpis(self, name):
+        """Counts and date range of one populated analytics scope.
+
+        Undated messages (no parseable date) count towards `total` and
+        `undated` but never towards `first_date`/`latest_date`, exactly as
+        the report summary ignores them for first/last while keeping them
+        in the totals. `incomplete` counts messages archived without full
+        metadata: their attachment rows may be absent even though the
+        original email had attachments.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                f'''SELECT COUNT(*) AS total,
+                           COALESCE(SUM(direction = 'incoming'), 0) AS incoming,
+                           COALESCE(SUM(direction = 'outgoing'), 0) AS outgoing,
+                           COALESCE(SUM(direction = 'draft'), 0) AS drafts,
+                           COALESCE(SUM(date_ts IS NULL), 0) AS undated,
+                           COALESCE(SUM(complete = 0), 0) AS incomplete,
+                           MIN(CASE WHEN date_ts IS NOT NULL
+                               THEN date_text END) AS first_date,
+                           MAX(CASE WHEN date_ts IS NOT NULL
+                               THEN date_text END) AS latest_date
+                    FROM temp."{name}"''').fetchone()
+            return dict(row)
+
+    def analytics_activity(self, name, granularity="month"):
+        """Date buckets of one populated scope, with undated reported once.
+
+        Buckets are prefixes of the stored UTC date ('YYYY' for years,
+        'YYYY-MM' for months, 'YYYY-MM-DD' for days), the same strings the
+        report activity groups by, so Jalali labels can be derived from
+        them identically. Drafts count towards each bucket's total but
+        towards neither incoming nor outgoing, as in the reports; the
+        separate drafts column lets the caller keep a stacked view and the
+        workbook reconciled with the bucket totals.
+        """
+        width = {"day": 10, "month": 7, "year": 4}.get(granularity, 7)
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT substr(date_text, 1, ?) AS bucket,
+                           COUNT(*) AS total,
+                           COALESCE(SUM(direction = 'incoming'), 0) AS incoming,
+                           COALESCE(SUM(direction = 'outgoing'), 0) AS outgoing,
+                           COALESCE(SUM(direction = 'draft'), 0) AS drafts
+                    FROM temp."{name}"
+                    WHERE date_ts IS NOT NULL
+                    GROUP BY bucket
+                    ORDER BY bucket''', (width,)).fetchall()
+            undated = self.conn.execute(
+                f'SELECT COUNT(*) AS n FROM temp."{name}" '
+                "WHERE date_ts IS NULL").fetchone()["n"]
+            return {"rows": [dict(r) for r in rows], "undated": undated}
+
+    def _analytics_participants_sql(self, name, own_addresses=()):
+        """Participant union of one populated scope.
+
+        The same construction as _scope_participants_sql, driven by the
+        scope predicates instead of an id list: the sender side ('from')
+        contributes every scoped message, the recipient side ('to') only
+        messages the account actually sent (never drafts), and the
+        account's own addresses and aliases are excluded so rankings and
+        the unique-correspondent metric cover counterparties only.
+        """
+        own = [str(a).strip().lower() for a in (own_addresses or []) if a]
+        own_clause = (f"AND lower(u.addr) NOT IN ({','.join('?' * len(own))})"
+                      if own else "")
+        valid = ("u.addr IS NOT NULL AND u.addr <> '' "
+                 "AND instr(lower(u.addr), '@') > 0")
+        # A bare compound select (SQLite rejects parenthesized UNION
+        # branches); every caller wraps it once: FROM ({union}) AS u.
+        union = (
+            "SELECT s.message_id AS mid, m.sender_email AS addr, "
+            "m.sender_name AS nm, s.date_text AS ts, 'from' AS side "
+            f'FROM temp."{name}" s JOIN messages m ON m.id = s.message_id '
+            "UNION ALL "
+            "SELECT s.message_id, r.email, r.name, s.date_text, 'to' AS side "
+            f'FROM temp."{name}" s JOIN recipients r '
+            "ON r.message_id = s.message_id "
+            "WHERE s.direction = 'outgoing'")
+        return union, valid, own_clause, list(own)
+
+    def analytics_participant_counts(self, name, own_addresses=()):
+        """Unique external correspondents and domains of one scope."""
+        union, valid, own_clause, own = self._analytics_participants_sql(
+            name, own_addresses)
+        sql = f"""SELECT
+                    (SELECT COUNT(*) FROM (
+                       SELECT 1 FROM ({union}) AS u
+                       WHERE {valid} {own_clause}
+                       GROUP BY lower(u.addr))) AS correspondents,
+                    (SELECT COUNT(*) FROM (
+                       SELECT 1 FROM ({union}) AS u
+                       WHERE {valid} {own_clause}
+                       GROUP BY {self._domain_of('u.addr')})) AS domains"""
+        with self._lock:
+            return dict(self.conn.execute(sql, own + own).fetchone())
+
+    def analytics_correspondents(self, name, own_addresses=(), limit=10):
+        """Top external correspondents of one scope, report-style.
+
+        Uses exactly the aggregations of report_contacts: unique messages
+        per address and sender-side (incoming) / sent-side (outgoing)
+        counts, with the same note that in+out may exceed the unique
+        message count when a message lists the same address twice.
+        """
+        union, valid, own_clause, own = self._analytics_participants_sql(
+            name, own_addresses)
+        sql = f"""SELECT lower(u.addr) AS email,
+                         GROUP_CONCAT(DISTINCT u.nm) AS names,
+                         {self._domain_of('u.addr')} AS domain,
+                         COUNT(DISTINCT u.mid) AS messages,
+                         SUM(CASE WHEN u.side = 'from' THEN 1 ELSE 0 END) AS incoming,
+                         SUM(CASE WHEN u.side = 'to' THEN 1 ELSE 0 END) AS outgoing,
+                         MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen
+                  FROM ({union}) AS u
+                  WHERE {valid} {own_clause}
+                  GROUP BY lower(u.addr)
+                  ORDER BY messages DESC, email ASC
+                  LIMIT ?"""
+        with self._lock:
+            return [dict(r) for r in
+                    self.conn.execute(sql, own + [int(limit)]).fetchall()]
+
+    def analytics_domains(self, name, own_addresses=(), limit=10):
+        """Top external email domains of one scope, report-style.
+
+        Same aggregations as report_domains. `registered_org` marks domains
+        recorded in the account's organization directory; distinguishing a
+        real organization from a public provider shared by unrelated users
+        is the caller's job (it owns the provider list).
+        """
+        union, valid, own_clause, own = self._analytics_participants_sql(
+            name, own_addresses)
+        grouped = f"""SELECT {self._domain_of('u.addr')} AS domain,
+                             COUNT(DISTINCT lower(u.addr)) AS contacts,
+                             COUNT(DISTINCT u.mid) AS messages,
+                             MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen
+                      FROM ({union}) AS u
+                      WHERE {valid} {own_clause}
+                      GROUP BY {self._domain_of('u.addr')}"""
+        sql = f"""SELECT x.domain, x.contacts, x.messages,
+                         x.first_seen, x.last_seen,
+                         o.id IS NOT NULL AS registered_org
+                  FROM ({grouped}) AS x
+                  LEFT JOIN organizations o ON o.domain = x.domain
+                  ORDER BY x.messages DESC, x.domain ASC
+                  LIMIT ?"""
+        with self._lock:
+            return [dict(r) for r in
+                    self.conn.execute(sql, own + [int(limit)]).fetchall()]
+
+    def analytics_attachments(self, name):
+        """Attachment metadata of one scope.
+
+        `metadata_bytes` is the volume known from stored attachment
+        metadata; `stored_bytes` counts only attachments whose payload was
+        actually downloaded. Rows missing from the metadata never show up
+        here at all — the caller reports them as unknown, never as zero.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                f'''SELECT COUNT(*) AS attachments,
+                           COALESCE(SUM(a.size), 0) AS metadata_bytes,
+                           COALESCE(SUM(CASE WHEN a.relpath IS NOT NULL
+                                             AND a.relpath <> ''
+                                        THEN a.size ELSE 0 END), 0) AS stored_bytes
+                    FROM attachments a
+                    JOIN temp."{name}" s ON s.message_id = a.message_id
+                    ''').fetchone()
+            return dict(row)
 
 
 def content_hash_of(raw: bytes) -> str:

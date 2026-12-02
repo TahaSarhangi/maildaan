@@ -49,6 +49,7 @@ const state = {
     installing: false,     // a hand-off to the installer is in progress
   },
   pendingUpdateVersion: null, // version recorded when the installer was started
+  analytics: null,            // analytics workspace state (see anState())
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -146,11 +147,16 @@ function activeAccount() {
 
 const VIEW_TITLES = {
   archive: "nav.archive", sync: "nav.syncEmails", settings: "nav.settings",
-  account: "accounts.add", language: "appName",
+  analytics: "nav.analytics", account: "accounts.add", language: "appName",
 };
 
 function show(view, opts) {
   opts = opts || {};
+  // Leaving the analytics view retires its charts: the instances are
+  // disposed (no hidden canvases or resize listeners) and rebuilt from the
+  // stored payload on return.
+  if (state.view === "analytics" && view !== "analytics")
+    disposeAnalyticsCharts();
   state.view = view;
   for (const el of document.querySelectorAll("#content > section")) el.classList.add("hidden");
   const target = $("screen" + view.charAt(0).toUpperCase() + view.slice(1));
@@ -165,6 +171,7 @@ function show(view, opts) {
 
 function updateNav() {
   $("navArchive").classList.toggle("active", state.view === "archive");
+  $("navAnalytics").classList.toggle("active", state.view === "analytics");
   $("navSync").classList.toggle("active", state.view === "sync");
   $("navSettings").classList.toggle("active", state.view === "settings");
 }
@@ -183,6 +190,24 @@ function goArchive() {
   loadFolders();
   loadMessages();
   renderDetailEmpty();
+  renderDrillBar();
+}
+
+// Reset the archive's own filter controls without touching the analytics
+// state. Used when a drill-down takes over the message list.
+function resetArchiveControls() {
+  state.filters = { search: "", folder_id: null, date_from: null, date_to: null, party: "" };
+  const ff = $("filterFrom"), ft = $("filterTo"), fp = $("filterParty"), fl = $("filterFolder");
+  if (ff) ff.value = "";
+  if (ft) ft.value = "";
+  if (fp) fp.value = "";
+  if (fl) fl.value = "";
+  const box = $("searchBox");
+  if (box) box.value = "";
+  const panel = $("filterPanel");
+  if (panel) panel.classList.add("hidden");
+  state.page = 1;
+  resetSelection();
 }
 
 /* ------------------------------------------------------------------ language */
@@ -250,9 +275,17 @@ async function applyLanguage(lang) {
     loadMessages();
     // Re-render an already-open message so its date follows the new calendar.
     if (state.openMessageId != null) openMessage(state.openMessageId);
+    renderDrillBar();
   }
   if (state.view === "sync") renderSyncScreen();
   if (state.view === "settings") loadSettingsForms();
+  if (state.view === "analytics") {
+    const an = state.analytics;
+    if (an && an.payload) renderAnalytics(an.payload);
+    else if (an) loadAnalytics();
+    else loadAnalyticsFolders();
+    syncMoreFiltersLabel();
+  }
   if (reportState && reportState.open) renderReportDialog();
   if (state.update.popoverOpen) renderUpdatePopover();
   updateTopbar();
@@ -262,6 +295,10 @@ function applyTheme(theme) {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
   updateThemeButton();
+  // Charts read the CSS variables once per render, so a theme change while
+  // the analytics workspace is open re-renders them in the new palette.
+  if (state.view === "analytics" && state.analytics && state.analytics.payload)
+    renderAnalytics(state.analytics.payload);
 }
 
 async function toggleTheme() {
@@ -433,9 +470,13 @@ async function doSwitch(id) {
   state.page = 1;
   state.selectedMessage = null;
   resetSelection();
+  // Strict account isolation: no analytics payload of the previous account
+  // may survive the switch, not even as stale figures.
+  state.analytics = null;
   renderAccounts();
   if (state.view === "archive") goArchive();
   if (state.view === "sync") renderSyncScreen();
+  if (state.view === "analytics") goAnalytics();
 }
 
 /* ------------------------------------------------------- account form (add) */
@@ -631,9 +672,11 @@ async function loadMessages() {
   const list = $("messageList");
   if (!result.rows.length) {
     const stats = await api().getStats();
+    const hasFilters = filters.search || filters.party || filters.folder_id ||
+      filters.date_from || filters.date_to ||
+      (state.analytics && state.analytics.drill);
     const kind = stats.messages === 0 ? "notSynced"
-      : (filters.search || filters.party || filters.folder_id || filters.date_from || filters.date_to)
-        ? "noResults" : "emptyFolder";
+      : hasFilters ? "noResults" : "emptyFolder";
     list.innerHTML = emptyStateHtml(kind);
     bindEmptyActions();
     renderSelectionBar();
@@ -796,6 +839,9 @@ async function deleteMessagesFromArchive(ids, scopedToFolder) {
           const removed = res ? (res.messages || 0) : 0;
           resetSelection();
           state.openMessageId = null;
+          // Deleting messages invalidates the analytics figures for the same
+          // reason a completed sync does.
+          markAnalyticsStale();
           if (state.view === "archive") {
             loadFolders();
             loadMessages();
@@ -817,13 +863,23 @@ function bindEmptyActions() {
 
 function currentFilters() {
   const f = $("filterFrom"), tt = $("filterTo");
-  return {
+  const filters = {
     search: state.filters.search,
     folder_id: state.filters.folder_id,
     date_from: f && f.value ? Math.floor(new Date(f.value + "T00:00:00").getTime() / 1000) : null,
     date_to: tt && tt.value ? Math.floor(new Date(tt.value + "T23:59:59").getTime() / 1000) : null,
     party: state.filters.party,
   };
+  // A drill-down from analytics replaces the ordinary filter values with the
+  // exact message set behind one analytics figure (the chip bar states it).
+  const drill = state.analytics && state.analytics.drill;
+  if (drill) {
+    Object.keys(filters).forEach((k) => {
+      if (filters[k] === null || filters[k] === "") delete filters[k];
+    });
+    Object.assign(filters, drill.filters);
+  }
+  return filters;
 }
 
 function renderPagination() {
@@ -1206,6 +1262,9 @@ async function pollProgress() {
     state.syncRunning = false;
     const report = state.pendingReport || (s.status && s.status !== "idle" ? s : null);
     state.pendingReport = null;
+    // A completed sync changed the archive: analytics results computed from
+    // the previous state are obsolete and refresh on next visit (or now).
+    if (report) markAnalyticsStale();
     if (report) {
       state.syncReport = report;
       state.accounts = await api().getAccounts();
@@ -1830,6 +1889,846 @@ async function onGenerateReport() {
     buttons.forEach((b) => { b.disabled = false; });
     if (last) last.textContent = rdKey("generate", "Create Report");
   }
+}
+
+/* ----------------------------------------------------------------- analytics */
+
+const AN_FONT = '"Vazirmatn", "Segoe UI", Arial, sans-serif';
+const AN_CHARTS = {
+  activity: { id: "chartActivity", name: "activity" },
+  direction: { id: "chartDirection", name: "direction" },
+  correspondents: { id: "chartCorrespondents", name: "correspondents" },
+  domains: { id: "chartDomains", name: "domains" },
+};
+
+function anState() {
+  if (!state.analytics) {
+    state.analytics = {
+      cfg: null,        // last requested toolbar configuration
+      payload: null,    // last computed payload (null until first success)
+      seq: 0,           // stale-response guard across filter changes
+      loading: false,
+      stale: false,     // archive changed (sync/deletion) since the payload
+      charts: {},       // echarts instances by container id
+      cardDrills: {},   // KPI card id -> { extra, labelKey, labelParam }
+      drill: null,      // active archive drill-down from one analytics figure
+    };
+  }
+  return state.analytics;
+}
+
+function anKey(key, fallback) { return t("analytics." + key, fallback); }
+
+/* Locale-aware integers and percentages: grouped Latin digits converted to
+   Persian digits and separators when the interface language is Persian. */
+function anNum(value) {
+  const text = Number(value || 0).toLocaleString("en-US");
+  return state.lang === "fa" ? toDigits(text).replace(/,/g, "٬") : text;
+}
+function anPercent(value, withSign) {
+  const n = Number(value || 0);
+  const text = String(Math.abs(n) >= 100 ? Math.round(n) : n);
+  const core = state.lang === "fa"
+    ? toDigits(text).replace(".", "٫") + "٪"
+    : text + "%";
+  if (!withSign) return core;
+  return (n > 0 ? "+" : n < 0 ? "−" : "") + core;
+}
+function anBytes(total) {
+  const units = anKey("byteUnits", ["B", "KB", "MB", "GB"]);
+  const bytes = Number(total || 0);
+  if (!bytes) return "0";
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return anNum((bytes / Math.pow(1024, i)).toFixed(i ? 1 : 0)) + " " + units[i];
+}
+// Numeric tick labels of the value axes keep Persian digits on the Persian
+// interface, like every other figure of the workspace.
+function anAxisNum(value) {
+  return state.lang === "fa" ? toDigits(String(value)) : String(value);
+}
+
+// Gregorian bucket keys rendered through the active calendar, mirroring the
+// Jalali labels of the Excel reports on the Persian interface.
+let _anFormatters = null;
+function anFormatters() {
+  if (_anFormatters && _anFormatters.lang === state.lang) return _anFormatters;
+  const fa = state.lang === "fa";
+  const make = (opts) => new Intl.DateTimeFormat(fa ? "fa-IR" : "en-US", Object.assign({
+    calendar: fa ? "persian" : "gregory",
+    numberingSystem: fa ? "arabext" : "latn",
+    timeZone: "UTC",
+  }, opts));
+  _anFormatters = {
+    lang: state.lang,
+    day: make({ year: "numeric", month: "short", day: "numeric" }),
+    month: make({ year: "numeric", month: "long" }),
+    year: make({ year: "numeric" }),
+  };
+  return _anFormatters;
+}
+function anDate(value) {
+  if (!value) return "—";
+  const iso = String(value).slice(0, 10);
+  const d = new Date(iso + "T00:00:00Z");
+  if (isNaN(d)) return toDigits(String(value));
+  try { return anFormatters().day.format(d); } catch (e) { return toDigits(String(value)); }
+}
+function bucketLabel(key, granularity) {
+  if (key === null || key === undefined || key === "") return anKey("undated", "Undated");
+  const k = String(key);
+  const iso = k.length === 4 ? k + "-01-01" : (k.length === 7 ? k + "-01" : k.slice(0, 10));
+  const d = new Date(iso + "T00:00:00Z");
+  const fmt = anFormatters();
+  try {
+    if (granularity === "year") return fmt.year.format(d);
+    if (granularity === "month") return fmt.month.format(d);
+    return fmt.day.format(d);
+  } catch (e) { return toDigits(k); }
+}
+// Inclusive [from, to] epoch bounds of one activity bucket in UTC.
+function bucketRange(key, granularity) {
+  const k = String(key);
+  let startISO = k.slice(0, 10), endISO = startISO;
+  if (granularity === "year") {
+    startISO = k + "-01-01"; endISO = k + "-12-31";
+  } else if (granularity === "month") {
+    const y = Number(k.slice(0, 4)), m = Number(k.slice(5, 7));
+    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const mm = String(m).padStart(2, "0");
+    startISO = y + "-" + mm + "-01";
+    endISO = y + "-" + mm + "-" + String(dim).padStart(2, "0");
+  }
+  return [
+    Math.floor(Date.parse(startISO + "T00:00:00Z") / 1000),
+    Math.floor(Date.parse(endISO + "T23:59:59Z") / 1000),
+  ];
+}
+
+/* ------------------------------------------------------------- scope toolbar */
+
+function analyticsOptions() {
+  const folders = $("anFolders");
+  return {
+    lang: state.lang,
+    range: $("anRange").value,
+    date_from: $("anFrom").value,
+    date_to: $("anTo").value,
+    folder_ids: Array.from(folders.selectedOptions || []).map((o) => Number(o.value)),
+    direction: $("anDirection").value,
+    include_drafts: $("anDrafts").value === "1",
+    party: $("anParty").value.trim(),
+    domain: $("anDomain").value.trim().toLowerCase(),
+    keyword: $("anKeyword").value.trim(),
+    granularity: $("anGranularity").value,
+    limit: Number($("anLimit").value) || 10,
+  };
+}
+
+function applyAnalyticsCfg(cfg) {
+  const c = cfg || {};
+  $("anRange").value = c.range || "all";
+  $("anFrom").value = c.date_from || "";
+  $("anTo").value = c.date_to || "";
+  $("anDirection").value = c.direction || "both";
+  $("anDrafts").value = c.include_drafts ? "1" : "0";
+  $("anGranularity").value = c.granularity || "auto";
+  $("anLimit").value = String(c.limit || 10);
+  $("anParty").value = c.party || "";
+  $("anDomain").value = c.domain || "";
+  $("anKeyword").value = c.keyword || "";
+  const sel = $("anFolders");
+  const ids = new Set((c.folder_ids || []).map(String));
+  Array.from(sel.options).forEach((o) => { o.selected = ids.has(o.value); });
+  updateAnalyticsDateFields();
+}
+
+function updateAnalyticsDateFields() {
+  const custom = $("anRange").value === "custom";
+  $("anFrom").disabled = !custom;
+  $("anTo").disabled = !custom;
+}
+
+function syncMoreFiltersLabel() {
+  const panel = $("anMorePanel");
+  const open = panel && !panel.classList.contains("hidden");
+  $("anMore").textContent = anKey(open ? "fewerFilters" : "moreFilters",
+    open ? "Fewer filters" : "More filters");
+}
+
+async function loadAnalyticsFolders() {
+  const sel = $("anFolders");
+  if (!sel) return;
+  const keep = new Set(Array.from(sel.selectedOptions || []).map((o) => o.value));
+  const folders = await api().reportFolders();
+  const list = Array.isArray(folders) && !folders.error_key ? folders : [];
+  sel.innerHTML = list.map((f) => {
+    const name = state.folderDisplay[f.display_name] || f.display_name || f.imap_name;
+    return '<option value="' + f.id + '">' + esc(name) + "</option>";
+  }).join("");
+  Array.from(sel.options).forEach((o) => { o.selected = keep.has(o.value); });
+}
+
+/* ------------------------------------------------------- loading and states */
+
+function goAnalytics() {
+  const an = anState();
+  show("analytics");
+  loadAnalyticsFolders();
+  if (an.stale || !an.payload) loadAnalytics();
+  else renderAnalytics(an.payload);
+}
+
+function markAnalyticsStale() {
+  const an = state.analytics;
+  if (!an) return;                       // analytics never opened: nothing cached
+  an.stale = true;
+  if (state.view === "analytics") loadAnalytics();
+}
+
+async function loadAnalytics() {
+  const an = anState();
+  if (!activeAccount()) { renderAnalyticsEmpty("noAccount"); return; }
+  const seq = ++an.seq;
+  an.cfg = analyticsOptions();
+  an.loading = true;
+  renderAnalyticsLoading();
+  let res = null;
+  try {
+    res = await api().analyticsData(JSON.stringify(an.cfg));
+  } catch (e) { res = { error_key: "analytics.failed" }; }
+  if (seq !== an.seq) return;            // superseded by a newer scope request
+  an.loading = false;
+  if (!res || res.error_key) {
+    if (res) reportError(res);
+    renderAnalyticsError(res);
+    return;
+  }
+  an.payload = res;
+  an.stale = false;
+  renderAnalytics(res);
+}
+
+function renderAnalyticsLoading() {
+  const an = anState();
+  renderAnalyticsStatus(null);
+  if (an.payload) {
+    $("anContent").classList.add("an-busy");
+    return;
+  }
+  const box = $("anEmpty");
+  box.innerHTML = '<div class="an-loading"><span class="upd-spinner"></span>' +
+    esc(anKey("calculating", "Calculating…")) + "</div>";
+  box.classList.remove("hidden");
+  $("anContent").classList.add("hidden");
+}
+
+function renderAnalyticsError(res) {
+  disposeAnalyticsCharts();
+  const box = $("anEmpty");
+  box.innerHTML = '<div class="an-error">' + icon("spam") +
+    '<div class="an-error-text">' +
+    (errorResultHtml(res) || esc(t("common.error", "Error"))) +
+    "</div>" +
+    '<button class="btn" id="anRetry">' + esc(t("common.retry", "Retry")) + "</button></div>";
+  box.classList.remove("hidden");
+  $("anContent").classList.add("hidden");
+  const btn = $("anRetry");
+  if (btn) btn.addEventListener("click", () => loadAnalytics());
+}
+
+// Empty-scope state: an archive without any message looks different from a
+// scope that simply matches nothing. getStats tells them apart, as in the
+// archive view.
+function renderAnalyticsEmpty(kind) {
+  disposeAnalyticsCharts();
+  renderAnalyticsStatus({ notes: ["empty"], kpis: { total: 0, undated: 0, incomplete: 0 } });
+  $("anContent").classList.add("hidden");
+  const box = $("anEmpty");
+  const fill = (inner) => { box.innerHTML = inner; bindEmptyActions(); box.classList.remove("hidden"); };
+  if (kind === "noAccount") { fill(emptyStateHtml("noAccount")); return; }
+  api().getStats().then((stats) => {
+    const emptyArchive = stats && !stats.error_key && stats.messages === 0;
+    fill(emptyStateHtml(emptyArchive ? "notSynced" : "noResults"));
+  });
+}
+
+/* ---------------------------------------------------------------- rendering */
+
+function renderAnalytics(p) {
+  $("anContent").classList.remove("an-busy");
+  syncMoreFiltersLabel();
+  if (!p) return;
+  const total = (p.kpis || {}).total || 0;
+  renderAnalyticsStatus(p);
+  if (!total) { renderAnalyticsEmpty("noResults"); return; }
+  $("anEmpty").classList.add("hidden");
+  $("anContent").classList.remove("hidden");
+  renderAnalyticsKpis(p);
+  renderAnalyticsComparison(p);
+  renderActivityChart(p);
+  renderDirectionChart(p);
+  renderCorrespondentsChart(p);
+  renderDomainsChart(p);
+}
+
+function renderAnalyticsStatus(p) {
+  const parts = [];
+  if (p) {
+    const k = p.kpis || {};
+    if (k.undated)
+      parts.push('<span class="an-note warn">' +
+        esc(anKey("noteUndated", "{n} message(s) have no stored date; they count towards the totals but never towards the timeline or first/latest dates.")
+          .replace("{n}", anNum(k.undated))) + "</span>");
+    if (k.incomplete)
+      parts.push('<span class="an-note warn">' +
+        esc(anKey("noteIncomplete", "Some messages were archived without full metadata; their attachment figures are a lower bound, not a confirmed zero.")) +
+        "</span>");
+    if ((p.notes || []).indexOf("empty") >= 0)
+      parts.push('<span class="an-note">' + esc(anKey("noteNoMatches", "No messages match this scope.")) + "</span>");
+    if (!window.echarts)
+      parts.push('<span class="an-note warn">' +
+        esc(anKey("chartsUnavailable", "The chart component could not be loaded; the figures remain available.")) + "</span>");
+    if (p.elapsed_ms != null)
+      parts.push('<span class="an-elapsed">' +
+        esc(anKey("elapsed", "Calculated in {ms} ms").replace("{ms}", toDigits(p.elapsed_ms))) +
+        "</span>");
+  }
+  $("anStatus").innerHTML = parts.join("");
+}
+
+function renderAnalyticsKpis(p) {
+  const an = anState();
+  const k = p.kpis || {};
+  const att = p.attachments || {};
+  const includeDrafts = !!((p.scope || {}).include_drafts);
+  const ak = anKey;
+  // One drill-down per figure: the exact message set behind the number,
+  // carrying the shared scope so the archive needs no second exploration.
+  const cards = [
+    { label: ak("kTotal", "Archived messages"), value: k.total,
+      sub: ak(includeDrafts ? "kTotalSubIncluded" : "kTotalSubExcluded",
+              includeDrafts ? "Drafts included" : "Drafts excluded"),
+      drill: {}, drillKey: "drillTotal" },
+    { label: ak("kIncoming", "Incoming"), value: k.incoming,
+      drill: { direction: "incoming" }, drillKey: "drillIncoming" },
+    { label: ak("kOutgoing", "Outgoing"), value: k.outgoing,
+      drill: { direction: "outgoing" }, drillKey: "drillOutgoing" },
+    { label: ak("kDrafts", "Drafts / other"), value: k.drafts,
+      drill: { direction: "draft" }, drillKey: "drillDrafts" },
+    { label: ak("kUndated", "Undated"), value: k.undated,
+      sub: ak("kUndatedSub", "No stored date"),
+      drill: { undated: true }, drillKey: "drillUndated" },
+    { label: ak("kCorrespondents", "Unique correspondents"),
+      value: p.unique_correspondents,
+      sub: ak("kCorrespondentsSub", "External only — your own addresses excluded"),
+      drill: { external_participants: true }, drillKey: "drillCorrespondents" },
+    { label: ak("kDomains", "Unique email domains"), value: p.unique_domains,
+      sub: ak("kDomainsSub", "External email domains"),
+      drill: { external_participants: true }, drillKey: "drillCorrespondents" },
+    { label: ak("kAttachments", "Attachments"), value: att.attachments,
+      sub: ak("kAttachmentsSub", "Known metadata volume: {size}")
+        .replace("{size}", anBytes(att.metadata_bytes || 0)),
+      hint: ak("kAttachmentsHint", "Metadata volume is not the downloaded payload size; missing metadata means not archived, never confirmed zero."),
+      drill: { has_attachment: true }, drillKey: "drillAttachments" },
+    { label: ak("kSpan", "Correspondence span"), value: anDate(k.first_date),
+      sub: ak("kLatest", "Latest:") + " " + anDate(k.latest_date) },
+  ];
+  an.cardDrills = {};
+  let html = "";
+  cards.forEach((c, i) => {
+    // A figure of zero has an empty message set behind it: the card stays
+    // informative but is not clickable (neither is the span card, whose
+    // value is a date rather than a count).
+    const clickable = c.drill && typeof c.value === "number" && c.value > 0;
+    if (clickable) {
+      const did = "anCard" + i;
+      an.cardDrills[did] = { extra: c.drill, labelKey: c.drillKey };
+      html += '<div class="an-kpi clickable" data-did="' + did + '" title="' +
+        esc(anKey("drillHint", "Open these messages in the archive")) + '">';
+    } else {
+      html += '<div class="an-kpi">';
+    }
+    html += '<div class="an-kpi-label">' + esc(c.label) + "</div>" +
+      '<div class="an-kpi-value">' +
+      (typeof c.value === "number" ? esc(anNum(c.value)) : esc(c.value)) +
+      "</div>" +
+      (c.sub ? '<div class="an-kpi-sub">' + esc(c.sub) + "</div>" : "") +
+      (c.hint ? '<div class="an-kpi-hint">' + esc(c.hint) + "</div>" : "") +
+      "</div>";
+  });
+  $("anKpis").innerHTML = html;
+}
+
+function renderAnalyticsComparison(p) {
+  const box = $("anComparison");
+  const cmp = p.comparison || {};
+  if (!cmp.enabled) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  const metrics = [
+    ["total", anKey("cmpMessages", "Messages")],
+    ["incoming", anKey("kIncoming", "Incoming")],
+    ["outgoing", anKey("kOutgoing", "Outgoing")],
+    ["undated", anKey("kUndated", "Undated")],
+    ["correspondents", anKey("kCorrespondents", "Unique correspondents")],
+    ["domains", anKey("kDomains", "Unique email domains")],
+  ];
+  const cur = cmp.current || {}, prev = cmp.previous || {}, ch = cmp.changes || {};
+  let rows = "";
+  for (const [key, label] of metrics) {
+    const c = cur[key] || 0, pr = prev[key] || 0;
+    const change = ch[key] || {};
+    const delta = change.delta != null ? change.delta : c - pr;
+    const pct = change.percent;
+    const cls = delta > 0 ? "an-delta-up" : delta < 0 ? "an-delta-down" : "an-delta-zero";
+    const sign = delta > 0 ? "+" : "";
+    rows += "<tr><td>" + esc(label) + "</td>" +
+      '<td class="num">' + esc(anNum(c)) + "</td>" +
+      '<td class="num">' + esc(anNum(pr)) + "</td>" +
+      '<td class="num ' + cls + '">' + esc(sign + anNum(delta)) + "</td>" +
+      '<td class="num ' + cls + '">' +
+      (pct == null ? "—" : esc(anPercent(pct, true))) + "</td></tr>";
+  }
+  box.innerHTML =
+    '<div class="an-compare-head">' +
+      '<h2 class="an-compare-title">' + esc(anKey("cmpTitle", "Period comparison")) + "</h2>" +
+      '<span class="an-compare-periods">' +
+        esc(anKey("cmpCurrent", "Current period")) + ": " +
+        esc(anDate(cmp.current_period ? cmp.current_period[0] : "")) + " – " +
+        esc(anDate(cmp.current_period ? cmp.current_period[1] : "")) +
+        " &nbsp;•&nbsp; " +
+        esc(anKey("cmpPrevious", "Previous period")) + ": " +
+        esc(anDate(cmp.previous_period ? cmp.previous_period[0] : "")) + " – " +
+        esc(anDate(cmp.previous_period ? cmp.previous_period[1] : "")) +
+      "</span>" +
+    "</div>" +
+    '<table class="an-compare-table"><thead><tr>' +
+      "<th>" + esc(anKey("cmpMetric", "Metric")) + "</th>" +
+      '<th style="text-align:end">' + esc(anKey("cmpCurrentShort", "Current")) + "</th>" +
+      '<th style="text-align:end">' + esc(anKey("cmpPreviousShort", "Previous")) + "</th>" +
+      '<th style="text-align:end">' + esc(anKey("cmpChange", "Change")) + "</th>" +
+      '<th style="text-align:end">' + esc(anKey("cmpChangePct", "Change %")) + "</th>" +
+    "</tr></thead><tbody>" + rows + "</tbody></table>";
+}
+
+/* ------------------------------------------------------------------- charts */
+
+function anPalette() {
+  const css = getComputedStyle(document.documentElement);
+  const v = (name, fallback) => (css.getPropertyValue(name) || "").trim() || fallback;
+  return {
+    text: v("--text", "#1e2a38"), muted: v("--muted", "#687589"),
+    border: v("--border", "#dde3ec"), surface: v("--surface", "#ffffff"),
+    primary: v("--primary", "#1f4e79"), success: v("--success", "#1e8e5a"),
+    warning: v("--warning", "#a06a00"),
+  };
+}
+
+function anChart(id) {
+  const an = anState();
+  const dom = $(id);
+  if (!dom || !window.echarts) return null;
+  let chart = an.charts[id];
+  if (chart && chart.isDisposed()) { delete an.charts[id]; chart = null; }
+  if (!chart) {
+    dom.innerHTML = "";                 // drop any empty-state placeholder
+    chart = window.echarts.init(dom, null, { renderer: "canvas" });
+    an.charts[id] = chart;
+  }
+  return chart;
+}
+
+function disposeAnalyticsCharts() {
+  const an = state.analytics;
+  if (!an) return;
+  for (const id of Object.keys(an.charts)) {
+    const chart = an.charts[id];
+    if (chart && !chart.isDisposed()) chart.dispose();
+  }
+  an.charts = {};
+}
+
+function anResizeCharts() {
+  const an = state.analytics;
+  if (!an) return;
+  for (const id of Object.keys(an.charts)) {
+    const chart = an.charts[id];
+    if (chart && !chart.isDisposed()) chart.resize();
+  }
+}
+
+function anEmptyChart(id) {
+  const an = anState();
+  const chart = an.charts[id];
+  if (chart && !chart.isDisposed()) { chart.dispose(); delete an.charts[id]; }
+  const el = $(id);
+  if (el) el.innerHTML = '<div class="an-chart-empty">' +
+    esc(anKey("noChartData", "No data in this scope")) + "</div>";
+}
+
+function anTooltip(pal) {
+  return {
+    backgroundColor: pal.surface, borderColor: pal.border, borderWidth: 1,
+    padding: 8, extraCssText: "max-width:300px;box-shadow:0 4px 16px rgba(0,0,0,.2);",
+    textStyle: { color: pal.text, fontFamily: AN_FONT, fontSize: 12 },
+  };
+}
+function anAxisLabel(pal) {
+  return { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 };
+}
+
+function renderActivityChart(p) {
+  const sub = $("anActivitySub");
+  const activity = p.activity || {};
+  const rows = activity.rows || [];
+  const g = p.granularity || "month";
+  const includeDrafts = !!((p.scope || {}).include_drafts);
+  const chart = anChart("chartActivity");
+  if (!chart) { if (sub) sub.textContent = ""; anEmptyChart("chartActivity"); return; }
+  const undated = activity.undated || 0;
+  const granWord = anKey(g === "day" ? "granDayWord" : g === "year" ? "granYearWord" : "granMonthWord",
+    g === "day" ? "day" : g === "year" ? "year" : "month");
+  if (sub)
+    sub.textContent = anKey("subGranularity", "Grouped by {granularity}").replace("{granularity}", granWord) +
+      (undated ? " • " + anKey("subUndated", "{n} message(s) without a date are not shown in the timeline")
+        .replace("{n}", anNum(undated)) : "");
+  if (!rows.length) { anEmptyChart("chartActivity"); return; }
+  const pal = anPalette();
+  const names = {
+    incoming: anKey("incoming", "Incoming"),
+    outgoing: anKey("outgoing", "Outgoing"),
+    draft: anKey("drafts", "Drafts"),
+    total: anKey("total", "Total"),
+  };
+  const zoom = rows.length > 30;
+  chart.setOption({
+    color: [pal.primary, pal.success, pal.warning],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const row = rows[params[0].dataIndex];
+        if (!row) return "";
+        const lines = ['<div style="font-weight:700;margin-bottom:4px">' +
+          esc(bucketLabel(row.bucket, g)) + "</div>"];
+        lines.push(names.incoming + ": " + anNum(row.incoming));
+        lines.push(names.outgoing + ": " + anNum(row.outgoing));
+        if (includeDrafts) lines.push(names.draft + ": " + anNum(row.drafts || 0));
+        lines.push("<b>" + names.total + ": " + anNum(row.total) + "</b>");
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    legend: { data: includeDrafts ? [names.incoming, names.outgoing, names.draft]
+                               : [names.incoming, names.outgoing],
+      top: 0, right: 6, itemWidth: 11, itemHeight: 11,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    grid: { left: 12, right: 16, top: 30, bottom: zoom ? 42 : 14, containLabel: true },
+    xAxis: { type: "category", data: rows.map((r) => bucketLabel(r.bucket, g)),
+      axisLabel: Object.assign({ hideOverlap: true }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+        { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    dataZoom: zoom ? [{
+      type: "slider", bottom: 8, height: 16, start: 0, end: 100,
+      borderColor: pal.border, fillerColor: pal.primary + "33",
+      handleStyle: { color: pal.primary }, moveHandleSize: 14,
+      labelFormatter: (value) => bucketLabel(rows[value] ? rows[value].bucket : "", g),
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 10 },
+    }] : [],
+    series: [
+      { name: names.incoming, type: "bar", stack: "an", barMaxWidth: 34,
+        emphasis: { focus: "series" },
+        itemStyle: { color: pal.primary, borderRadius: zoom ? 0 : [3, 3, 0, 0] },
+        data: rows.map((r) => r.incoming) },
+      { name: names.outgoing, type: "bar", stack: "an", barMaxWidth: 34,
+        emphasis: { focus: "series" },
+        itemStyle: { color: pal.success, borderRadius: zoom ? 0 : [3, 3, 0, 0] },
+        data: rows.map((r) => r.outgoing) },
+      ...(includeDrafts ? [{
+        name: names.draft, type: "bar", stack: "an", barMaxWidth: 34,
+        emphasis: { focus: "series" }, itemStyle: { color: pal.warning },
+        data: rows.map((r) => r.drafts || 0) }] : []),
+    ],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const row = rows[params.dataIndex];
+    if (!row) return;
+    const fromTo = bucketRange(row.bucket, g);
+    analyticsDrill({ date_from: fromTo[0], date_to: fromTo[1] },
+      "drillBucket", bucketLabel(row.bucket, g));
+  });
+}
+
+function renderDirectionChart(p) {
+  const chart = anChart("chartDirection");
+  if (!chart) { anEmptyChart("chartDirection"); return; }
+  const rows = (p.direction || []).filter((r) => r.count > 0);
+  if (!rows.length) { anEmptyChart("chartDirection"); return; }
+  const pal = anPalette();
+  const labels = {
+    incoming: anKey("incoming", "Incoming"),
+    outgoing: anKey("outgoing", "Outgoing"),
+    draft: anKey("drafts", "Drafts"),
+  };
+  const colors = { incoming: pal.primary, outgoing: pal.success, draft: pal.warning };
+  const total = (p.kpis || {}).total || 0;
+  chart.setOption({
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const name = params.data.drillKey === "draft" ? labels.draft
+          : params.data.drillKey === "incoming" ? labels.incoming : labels.outgoing;
+        const pct = total ? (params.value / total) * 100 : 0;
+        return "<b>" + name + "</b><br>" +
+          esc(anKey("messagesCol", "Messages")) + ": " + anNum(params.value) +
+          " (" + anPercent(pct) + ")";
+      } }, anTooltip(pal)),
+    legend: { bottom: 4, itemWidth: 11, itemHeight: 11,
+      data: rows.map((r) => labels[r.key]),
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    series: [{
+      type: "pie", radius: ["46%", "70%"], center: ["50%", "46%"],
+      avoidLabelOverlap: true,
+      itemStyle: { borderColor: pal.surface, borderWidth: 2 },
+      label: { show: true, color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5,
+        formatter: (params) => params.name + " " + anPercent(params.percent) },
+      emphasis: { label: { show: true, fontWeight: "bold", color: pal.text } },
+      data: rows.map((r) => ({ name: labels[r.key], value: r.count,
+        drillKey: r.key, itemStyle: { color: colors[r.key] } })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const key = params.data && params.data.drillKey;
+    if (key === "incoming") analyticsDrill({ direction: "incoming" }, "drillIncoming");
+    else if (key === "outgoing") analyticsDrill({ direction: "outgoing" }, "drillOutgoing");
+    else if (key === "draft") analyticsDrill({ direction: "draft" }, "drillDrafts");
+  });
+}
+
+function renderCorrespondentsChart(p) {
+  const chart = anChart("chartCorrespondents");
+  if (!chart) { anEmptyChart("chartCorrespondents"); return; }
+  const rows = (p.correspondents || []).slice().reverse();   // rank 1 on top
+  if (!rows.length) { anEmptyChart("chartCorrespondents"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  const names = {
+    incoming: anKey("incoming", "Incoming"),
+    outgoing: anKey("outgoing", "Outgoing"),
+    messages: anKey("messagesCol", "Messages"),
+  };
+  chart.setOption({
+    color: [pal.primary],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const c = params.data;
+        return '<div style="max-width:280px"><b>' +
+          esc(c.display_name && c.display_name !== c.email ? c.display_name + " &lt;" + c.email + "&gt;" : c.email) +
+          "</b><br>" +
+          names.messages + ": " + anNum(c.messages) + "<br>" +
+          names.incoming + ": " + anNum(c.incoming || 0) + " • " +
+          names.outgoing + ": " + anNum(c.outgoing || 0) +
+          '<div style="margin-top:4px;color:' + pal.muted + '">' +
+          esc(anKey("nonAdditive", "Incoming + outgoing can exceed the message count when one message lists this address more than once (for example as To and Cc).")) +
+          "</div></div>";
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => r.display_name || r.email),
+      axisLabel: Object.assign({ width: 170, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22, itemStyle: { color: pal.primary, borderRadius: 3 },
+      emphasis: { itemStyle: { color: pal.primary } },
+      // ECharts sizes each bar from the item's `value`; the whole row rides
+      // along so the drill-down handler can resolve the exact message set.
+      data: rows.map((r) => Object.assign({}, r, { value: r.messages })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const c = params.data;
+    if (!c || !c.email) return;
+    analyticsDrill({ contact_email: c.email }, "drillCorrespondent",
+      c.display_name || c.email);
+  });
+}
+
+function renderDomainsChart(p) {
+  const chart = anChart("chartDomains");
+  if (!chart) { anEmptyChart("chartDomains"); return; }
+  const rows = (p.domains || []).slice().reverse();
+  if (!rows.length) { anEmptyChart("chartDomains"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  const typeOf = (d) => d.is_organization
+    ? anKey("typeOrg", "Organization domain (directory)")
+    : d.is_public_provider
+      ? anKey("typeProvider", "Public email provider")
+      : anKey("typeCustom", "Custom domain");
+  chart.setOption({
+    color: [pal.success],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const d = params.data;
+        return '<div style="max-width:280px"><b>' + esc(d.domain) + "</b><br>" +
+          esc(anKey("messagesCol", "Messages")) + ": " + anNum(d.messages) + " • " +
+          esc(anKey("domainContacts", "unique contacts")) + ": " + anNum(d.contacts || 0) +
+          "<br>" + esc(typeOf(d)) +
+          '<div style="margin-top:4px;color:' + pal.muted + '">' +
+          esc(anKey("domainNote", "An email domain is not an organization by itself; a domain recorded in this account's directory (and not a public provider) is treated as an organization domain — a classification from this account's own archive, not independent verification.")) +
+          "</div></div>";
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => r.domain),
+      axisLabel: Object.assign({ width: 170, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22, itemStyle: { color: pal.success, borderRadius: 3 },
+      data: rows.map((r) => Object.assign({}, r, { value: r.messages })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const d = params.data;
+    if (!d || !d.domain) return;
+    analyticsDrill({ participant_domain: d.domain }, "drillDomain", d.domain);
+  });
+}
+
+/* ---------------------------------------------------------------- drill-down */
+
+// Navigate the archive to the exact message set behind one analytics figure.
+// The shared scope (folders, parties, keyword, drafts handling, date window)
+// travels along, so the archive needs no second exploration and the chip bar
+// can state the context in one line.
+function analyticsDrill(extra, labelKey, labelParam) {
+  const an = anState();
+  const payload = an.payload || {};
+  const cfg = payload.scope || an.cfg || {};
+  const scopeWindow = payload.scope_window || {};
+  const filters = {};
+  if (cfg.folder_ids && cfg.folder_ids.length)
+    filters.folder_ids = cfg.folder_ids.slice();
+  if (cfg.keyword) filters.search = cfg.keyword;
+  if (cfg.party) filters.party = cfg.party;
+  if (cfg.direction && cfg.direction !== "both") filters.direction = cfg.direction;
+  if (!cfg.include_drafts) filters.exclude_drafts = true;
+  if (scopeWindow.date_from) filters.date_from = scopeWindow.date_from;
+  if (scopeWindow.date_to) filters.date_to = scopeWindow.date_to;
+  Object.keys(extra || {}).forEach((k) => { filters[k] = extra[k]; });
+  an.drill = { filters, labelKey, labelParam: labelParam || "" };
+  resetArchiveControls();
+  show("archive");
+  loadFolders();
+  loadMessages();
+  renderDetailEmpty();
+  renderDrillBar();
+}
+
+function clearDrill(silent) {
+  if (state.analytics) state.analytics.drill = null;
+  renderDrillBar();
+  if (!silent && state.view === "archive") loadMessages();
+}
+
+function renderDrillBar() {
+  const bar = $("drillBar");
+  const drill = state.analytics && state.analytics.drill;
+  if (!bar) return;
+  if (!drill) { bar.classList.add("hidden"); bar.innerHTML = ""; return; }
+  bar.classList.remove("hidden");
+  const label = anKey(drill.labelKey, drill.labelKey)
+    .replace("{label}", drill.labelParam || "")
+    .replace("{name}", drill.labelParam || "")
+    .replace("{domain}", drill.labelParam || "");
+  bar.innerHTML =
+    '<span class="drill-label">' + icon("chart") +
+      esc(anKey("drillFrom", "Analytics scope")) + "</span>" +
+    '<span class="drill-scope">' + esc(label) + "</span>" +
+    '<button class="btn" id="drillBack">' +
+      esc(anKey("backToAnalytics", "Back to analytics")) + "</button>" +
+    '<button class="btn drill-clear" id="drillClear" title="' +
+      esc(t("common.close", "Close")) + '">' + icon("x") + "</button>";
+  $("drillBack").addEventListener("click", () => goAnalytics());
+  $("drillClear").addEventListener("click", () => clearDrill(false));
+}
+
+/* --------------------------------------------------------------- export */
+
+async function onAnalyticsExport() {
+  if (state.busy) return;
+  const account = activeAccount();
+  if (!account) { errorModal({ error_key: "accounts.none" }); return; }
+  state.busy = true;
+  try {
+    const res = await api().analyticsExport(JSON.stringify(analyticsOptions()));
+    if (!res) return;                     // the save dialog was cancelled
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("export.created", "Report created.")) + "<br>" + esc(res.path), "success");
+  } finally { state.busy = false; }
+}
+
+async function saveAnalyticsImage(key) {
+  const entry = AN_CHARTS[key];
+  const chart = entry && anState().charts[entry.id];
+  if (!chart || chart.isDisposed()) {
+    toast("<div>" + esc(anKey("noChart", "Nothing to save yet.")) + "</div>", "error");
+    return;
+  }
+  try {
+    const dataUrl = chart.getDataURL({ type: "png", pixelRatio: 2,
+      backgroundColor: anPalette().surface });
+    const res = await api().saveChartDataUrl(dataUrl, entry.name);
+    if (!res) return;
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("common.savedToFile", "Saved to:")) + "<br>" + esc(res.path), "success");
+  } catch (e) {
+    toast("<div>" + esc(anKey("invalidImage", "The chart image could not be saved.")) + "</div>", "error");
+  }
+}
+
+/* ----------------------------------------------------------------- bindings */
+
+function bindAnalytics() {
+  $("anRange").addEventListener("change", updateAnalyticsDateFields);
+  $("anApply").addEventListener("click", () => loadAnalytics());
+  $("anReset").addEventListener("click", () => {
+    applyAnalyticsCfg({ range: "all", date_from: "", date_to: "", folder_ids: [],
+                        direction: "both", include_drafts: false, party: "",
+                        domain: "", keyword: "", granularity: "auto", limit: 10 });
+    loadAnalytics();
+  });
+  $("anMore").addEventListener("click", () => {
+    $("anMorePanel").classList.toggle("hidden");
+    syncMoreFiltersLabel();
+  });
+  $("anGranularity").addEventListener("change", () => loadAnalytics());
+  $("anLimit").addEventListener("change", () => loadAnalytics());
+  $("anExport").addEventListener("click", onAnalyticsExport);
+  document.querySelectorAll(".an-save-img").forEach((btn) => {
+    btn.addEventListener("click", () => saveAnalyticsImage(btn.getAttribute("data-chart")));
+  });
+  window.addEventListener("resize", () => {
+    if (state.view === "analytics") anResizeCharts();
+  });
+  $("anKpis").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-did]");
+    if (!card) return;
+    const drill = anState().cardDrills[card.getAttribute("data-did")];
+    if (drill) analyticsDrill(drill.extra, drill.labelKey, drill.labelParam || "");
+  });
 }
 
 /* ----------------------------------------------------------------- settings */
@@ -2717,6 +3616,7 @@ function bindSearchAndFilters() {
       state.filters.search = value;
       state.page = 1;
       resetSelection();
+      clearDrill(true);   // manual browsing leaves the analytics drill scope
       if (state.view === "archive") loadMessages();
     }, 350);
   });
@@ -2744,6 +3644,7 @@ function bindSearchAndFilters() {
     state.filters.folder_id = $("filterFolder").value ? Number($("filterFolder").value) : null;
     state.page = 1;
     resetSelection();
+    clearDrill(true);
     loadFolders();
     loadMessages();
   });
@@ -2756,6 +3657,7 @@ function bindSearchAndFilters() {
     $("searchBox").value = "";
     state.page = 1;
     resetSelection();
+    clearDrill(true);
     loadFolders();
     loadMessages();
   });
@@ -2779,6 +3681,7 @@ function requestExit() {
 
 function bindOnce() {
   $("navArchive").addEventListener("click", goArchive);
+  $("navAnalytics").addEventListener("click", goAnalytics);
   $("navSync").addEventListener("click", () => { show("sync"); renderSyncScreen(); });
   $("navSettings").addEventListener("click", () => { show("settings"); loadSettingsForms(); });
   $("btnExport").addEventListener("click", openReportDialog);
@@ -2813,6 +3716,7 @@ function bindOnce() {
   bindSettingsForms();
   bindAppPasswordForms();
   bindSearchAndFilters();
+  bindAnalytics();
 }
 
 async function chooseLanguage(lang) {

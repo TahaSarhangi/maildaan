@@ -21,6 +21,7 @@ import webview
 
 import accounts
 import applock
+import analytics
 import config
 import dialogs
 import email_export
@@ -332,8 +333,13 @@ class AppApi:
                 filters = json.loads(filters_json)
         except ValueError:
             filters = {}
+        # Own addresses let the analytics drill-down predicates reuse the
+        # report direction definition; ordinary archive filters never set
+        # them, so the archive behavior is unchanged.
+        own = export.own_addresses(account)
         with storage.ArchiveDB(paths["db"]) as db:
-            rows = db.query_messages(filters, sort, page=1, page_size=1000000)
+            rows = db.query_messages(filters, sort, page=1, page_size=1000000,
+                                     own_addresses=own)
             return [r["id"] for r in rows]
 
     @requires_unlock
@@ -589,9 +595,10 @@ class AppApi:
                 filters = json.loads(filters_json)
         except ValueError:
             filters = {}
+        own = export.own_addresses(account)
         with storage.ArchiveDB(paths["db"]) as db:
             return db.search_query(filters, sort, int(page or 1),
-                                   int(page_size or 50))
+                                   int(page_size or 50), own_addresses=own)
 
     @requires_unlock
     @user_facing
@@ -888,6 +895,105 @@ class AppApi:
             return {"error_key": "export.failed",
                     "error_detail": str(exc)}
         return summary
+
+    # ------------------------------------------------------------- analytics
+
+    def _analytics_lang(self, options):
+        self.settings = config.load_settings()
+        return (options.get("lang") or self.settings.get("language") or "en")
+
+    @requires_unlock
+    @user_facing
+    def analyticsData(self, scope_json):
+        """Aggregated analytics of the active account for one shared scope.
+
+        Every figure is computed by SQLite over the archive of the active
+        account only, reusing the approved definitions of the reports; see
+        analytics.compute.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(scope_json)
+        lang = self._analytics_lang(options)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return analytics.compute(
+                    db, options, account, lang,
+                    options.get("granularity") or "auto",
+                    int(options.get("limit") or 10))
+        except Exception as exc:
+            logger.error("analytics computation failed\n%s",
+                         traceback.format_exc())
+            return {"error_key": "analytics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def analyticsExport(self, options_json):
+        """Excel workbook of the current analytics scope (native Save As).
+
+        Reuses the report builder's worksheet helpers and the exact scope
+        wording, so the analytics workbook and the correspondence reports
+        share one presentation layer.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "export.failed"}
+        options = self._parse_options(options_json)
+        lang = self._analytics_lang(options)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = dialogs.save_dialog(
+            "MailDaan", f"maildaan-analytics-{stamp}.xlsx", extension="xlsx")
+        if not target:
+            return None
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                payload = analytics.compute(
+                    db, options, account, lang,
+                    options.get("granularity") or "auto",
+                    int(options.get("limit") or 10))
+            summary = export.build_analytics_report(payload, lang, account,
+                                                     target)
+        except Exception as exc:
+            logger.error("analytics export failed\n%s", traceback.format_exc())
+            return {"error_key": "export.failed",
+                    "error_detail": str(exc)}
+        return summary
+
+    @requires_unlock
+    @user_facing
+    def saveChartDataUrl(self, data_url, suggested_name):
+        """Save one chart image produced by ECharts (native Save As dialog).
+
+        The frontend renders the chart and delivers a PNG data URL; the
+        payload is decoded and written to the chosen path. Chart data is
+        derived from the protected archive, so the endpoint stays locked.
+        """
+        if not data_url or not isinstance(data_url, str):
+            return {"error_key": "analytics.invalidImage"}
+        marker = ";base64,"
+        if (not data_url.startswith("data:image/") or
+                marker not in data_url):
+            return {"error_key": "analytics.invalidImage"}
+        try:
+            import base64
+            raw = base64.b64decode(data_url.split(marker, 1)[1])
+        except Exception:
+            return {"error_key": "analytics.invalidImage"}
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        name = (suggested_name or "chart") + "-" + stamp + ".png"
+        target = dialogs.save_dialog("MailDaan", name, extension="png")
+        if not target:
+            return None
+        try:
+            with open(target, "wb") as fh:
+                fh.write(raw)
+        except OSError as exc:
+            logger.error("chart image could not be saved\n%s", exc)
+            return {"error_key": "export.failed",
+                    "error_detail": str(exc)}
+        return {"ok": True, "path": target}
 
     # ------------------------------------------------------------ external
 

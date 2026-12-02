@@ -539,6 +539,100 @@ mark { background: var(--primary-soft); color: var(--primary);
 .settings-view { flex-direction: row; gap: 16px; padding: 20px; overflow-y: auto; align-items: flex-start; }
 .settings-card { flex: 1 1 0; max-width: 520px; }
 
+/* ------------------------------------------------------------- analytics */
+
+.analytics-view { overflow-y: auto; padding: 18px; }
+.analytics-wrap { display: flex; flex-direction: column; gap: 14px; max-width: 1400px; margin: 0 auto; }
+.analytics-toolbar { max-width: none; padding: 14px 16px; }
+.an-toolbar-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px 14px; align-items: end; }
+.an-toolbar-row + .an-toolbar-row { margin-top: 12px; padding-top: 12px;
+  border-top: 1px dashed var(--border); }
+.an-toolbar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Multi-folder selection: a native multiple list keeps every folder
+   reachable without a custom dropdown. */
+.an-folders { grid-column: span 2; }
+.an-folders select { min-height: 92px; }
+.an-folders option { padding: 3px 8px; }
+
+.an-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  font-size: 12.5px; color: var(--muted); min-height: 20px; }
+.an-note { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px;
+  border-radius: 12px; font-size: 12px; font-weight: 600;
+  background: var(--primary-soft); color: var(--primary); border: 1px solid transparent; }
+.an-note.warn { background: var(--warning-soft); color: var(--warning); }
+.an-note .ic { width: 13px; height: 13px; }
+.an-elapsed { font-size: 11px; color: var(--muted); margin-inline-start: auto; }
+
+.an-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 12px; }
+.an-kpi { background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); padding: 13px 15px; box-shadow: var(--shadow); }
+.an-kpi.clickable { cursor: pointer; }
+.an-kpi.clickable:hover { border-color: var(--primary); }
+.an-kpi .an-kpi-label { font-size: 11px; font-weight: 700; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .4px; }
+.an-kpi .an-kpi-value { font-size: 22px; font-weight: 700; margin-top: 5px;
+  unicode-bidi: plaintext; }
+.an-kpi .an-kpi-sub { font-size: 11px; color: var(--muted); margin-top: 3px;
+  unicode-bidi: plaintext; }
+.an-kpi .an-kpi-hint { font-size: 10.5px; color: var(--muted); margin-top: 5px; }
+
+.an-comparison { padding: 18px 20px; max-width: none; }
+.an-compare-head { display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+.an-compare-title { font-size: 14px; margin: 0; font-weight: 700; }
+.an-compare-periods { font-size: 11.5px; color: var(--muted); unicode-bidi: plaintext; }
+.an-compare-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.an-compare-table th { text-align: start; font-size: 11px; text-transform: uppercase;
+  letter-spacing: .4px; color: var(--muted); padding: 5px 10px 7px 0; border-bottom: 1px solid var(--border); }
+.an-compare-table td { padding: 6px 10px 6px 0; border-bottom: 1px dashed var(--border); }
+.an-compare-table tr:last-child td { border-bottom: none; }
+.an-compare-table td.num { text-align: end; unicode-bidi: plaintext; white-space: nowrap; }
+.an-delta-up { color: var(--success); font-weight: 700; }
+.an-delta-down { color: var(--danger); font-weight: 700; }
+.an-delta-zero { color: var(--muted); }
+
+.an-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+.an-chart-card { max-width: none; padding: 15px 18px 12px; }
+.an-chart-wide { grid-column: 1 / -1; }
+.an-chart-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; }
+.an-chart-title { font-size: 13.5px; margin: 0; font-weight: 700; }
+.an-chart-tools { display: inline-flex; gap: 8px; align-items: center; }
+.an-granularity { width: auto; min-width: 92px; min-height: 28px; padding: 4px 8px; font-size: 12px; }
+.an-chart-sub { font-size: 11.5px; color: var(--muted); margin: 4px 0 2px; }
+.an-chart { height: 290px; }
+.an-chart-tall { height: 320px; }
+.an-save-img { padding: 5px 8px; min-height: 28px; }
+.an-chart-empty { display: flex; align-items: center; justify-content: center;
+  height: 100%; color: var(--muted); font-size: 12.5px; }
+
+/* Analytics loading skeleton and error states. */
+.an-busy { opacity: .55; pointer-events: none; transition: opacity .15s ease; }
+.an-error { background: var(--danger-soft); border: 1px solid var(--danger);
+  color: var(--danger); border-radius: var(--radius); padding: 14px 16px;
+  font-size: 13px; display: flex; align-items: center; gap: 12px; }
+.an-error .btn { margin-inline-start: auto; }
+.an-empty { display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 10px; padding: 44px 20px; color: var(--muted);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow); }
+.an-empty .empty-ic { width: 40px; height: 40px; }
+.an-loading { display: flex; align-items: center; justify-content: center;
+  gap: 12px; padding: 40px 20px; color: var(--muted); font-size: 13px; }
+
+/* Drill-down context bar in the archive view: explains the exact message
+   set the user navigated to from one analytics figure. */
+.drill-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  background: var(--primary-soft); border-bottom: 1px solid var(--border);
+  font-size: 12px; flex-wrap: wrap; }
+.drill-bar .drill-label { font-weight: 700; color: var(--primary);
+  display: inline-flex; align-items: center; gap: 6px; }
+.drill-bar .drill-label .ic { width: 14px; height: 14px; }
+.drill-bar .drill-scope { color: var(--text); unicode-bidi: plaintext; }
+.drill-bar .btn { flex: 0 0 auto; padding: 4px 10px; min-height: 26px; font-size: 12px; }
+.drill-bar .drill-clear { margin-inline-start: auto; }
+
 /* ------------------------------------------------------------- modal */
 
 .modal-overlay {
