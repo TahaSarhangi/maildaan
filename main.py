@@ -103,7 +103,11 @@ class AppApi:
         self.bootstrapped = False  # set by getInitialState (frontend live)
         self._password = ""  # in-memory only, cleared when sync ends
         self._lock = threading.Lock()
-        self.updater = updater.UpdateManager(self)
+        self.updater = updater.UpdateManager(
+            self, on_change=self._push_update_state)
+        # Immediate first check in a background thread, then the periodic
+        # schedule: never blocks startup, accounts or the archive.
+        self.updater.start()
 
     # -------------------------------------------------------- application lock
 
@@ -534,6 +538,9 @@ class AppApi:
         return {"ok": True, "path": saved}
 
     def exitApp(self, force=False):
+        # Stop the automatic update schedule: no timer may survive the
+        # window it would notify.
+        self.updater.stop()
         if self.sync_running():
             if self.cancel_event:
                 self.cancel_event.set()
@@ -897,6 +904,23 @@ class AppApi:
         return {"ok": True}
 
     # ----------------------------------------------------------- updates
+
+    def _push_update_state(self, payload):
+        """Tell the frontend that update availability changed (badge update).
+
+        Mirrors the sync-report push: the payload travels as a JSON string
+        and maildaan.pushUpdateState() parses it. Called from the updater's
+        background thread, so it must tolerate a frontend that is not there
+        yet — bootstrapping pulls the state itself through getUpdateState().
+        """
+        try:
+            data = json.dumps(payload, ensure_ascii=False)
+            for window in webview.windows:
+                window.evaluate_js(
+                    "window.maildaan && maildaan.pushUpdateState('" +
+                    data.replace("\\", "\\\\").replace("'", "\\'") + "')")
+        except Exception:
+            pass
 
     def checkForUpdates(self, force=False):
         return self.updater.check(force=force)

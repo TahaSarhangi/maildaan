@@ -44,7 +44,6 @@ const state = {
     notes: "",
     percent: 0,
     error: "",
-    checked: false,        // at least one check has completed
     popoverOpen: false,
     installPrompted: false, // one "install now / later" prompt per completed download
     installing: false,     // a hand-off to the installer is in progress
@@ -1848,7 +1847,12 @@ const UPDATE = {
 };
 
 function updateBadgeVisible() {
-  return state.update.status === UPDATE.AVAILABLE || state.update.status === UPDATE.READY;
+  // A known newer release keeps its badge even when the last check could
+  // not be completed (ERROR while the version is still known) or the
+  // download failed: a network failure never removes the notification.
+  return state.update.status === UPDATE.AVAILABLE ||
+    state.update.status === UPDATE.READY ||
+    (state.update.status === UPDATE.ERROR && !!state.update.version);
 }
 
 function refreshUpdateChrome() {
@@ -1875,7 +1879,8 @@ function refreshUpdateChrome() {
     const pctNode = $("updatePct");
     if (pctNode) pctNode.textContent = toDigits(pct) + "%";
     let title = t("update.checkNow", "Check for Updates");
-    if (u.status === UPDATE.AVAILABLE)
+    if (u.status === UPDATE.AVAILABLE ||
+        (u.status === UPDATE.ERROR && u.version))
       title = t("update.newVersion", "Version available").replace("{version}", u.version || "");
     else if (u.status === UPDATE.READY) title = t("update.install", "Install Update");
     else if (u.status === UPDATE.DOWNLOADING)
@@ -2044,20 +2049,51 @@ function renderUpdatePopover() {
   placeUpdatePopover();
 }
 
-/* Automatic check shortly after boot: only lights the sidebar badge. */
-async function checkForUpdatesAuto() {
-  if (state.update.checked) return;
+/* Pull the updater's current state once: used while bootstrapping so a
+   release the backend already knows — restored from the persisted cache or
+   just found by the immediate background check — lights the sidebar badge
+   without waiting for anything. */
+async function loadUpdateState() {
   try {
-    const res = await api().checkForUpdates(false);
-    state.update.checked = true;
-    if (res && res.available) {
-      state.update.status = UPDATE.AVAILABLE;
-      state.update.version = res.version || "";
-      state.update.notes = res.notes || "";
-      refreshUpdateChrome();
-    }
+    applyBackgroundUpdateState(await api().getUpdateState());
   } catch (e) {
-    /* harmless: no badge, nothing to report */
+    /* harmless: the next check or opening the popover refreshes the state */
+  }
+}
+
+/* Apply an update state that arrived from the background: the startup pull
+   or a push from the backend after an automatic check. An active download,
+   a verified installer or an installation in progress always wins, so a
+   background response can never overwrite what the user is watching. */
+function applyBackgroundUpdateState(res) {
+  if (!res || res.error_key) return;
+  const u = state.update;
+  // An in-progress state always wins: an active download, a verified
+  // installer, an installation in progress, or a check the popover is
+  // currently waiting for must never be overwritten from the background.
+  if (u.status === UPDATE.DOWNLOADING || u.status === UPDATE.READY ||
+      u.status === UPDATE.CHECKING || u.installing) return;
+  if (res.available) {
+    u.status = UPDATE.AVAILABLE;
+    u.version = res.version || "";
+    u.notes = res.notes || "";
+    refreshUpdateChrome();
+    if (u.popoverOpen) renderUpdatePopover();
+    return;
+  }
+  if (res.offline) {
+    // The check could not be completed. The last-known release stays
+    // exactly in place: a network failure never clears the notification.
+    return;
+  }
+  // A completed, validated check confirmed this build is current, so any
+  // previously known availability is obsolete.
+  if (u.status === UPDATE.AVAILABLE || u.version) {
+    u.status = UPDATE.UPTODATE;
+    u.version = "";
+    u.notes = "";
+    refreshUpdateChrome();
+    if (u.popoverOpen) renderUpdatePopover();
   }
 }
 
@@ -2066,7 +2102,6 @@ async function updateCheck(force) {
   if (state.update.popoverOpen) renderUpdatePopover();
   try {
     const res = await api().checkForUpdates(!!force);
-    state.update.checked = true;
     if (res && res.available) {
       state.update.status = UPDATE.AVAILABLE;
       state.update.version = res.version || "";
@@ -2076,6 +2111,10 @@ async function updateCheck(force) {
       state.update.error = t("update.offline", "Update check unavailable (offline).");
     } else {
       state.update.status = UPDATE.UPTODATE;
+      // The check confirmed no newer release exists: drop any version the
+      // popover may still be showing from a previous, now obsolete check.
+      state.update.version = "";
+      state.update.notes = "";
     }
   } catch (e) {
     state.update.status = UPDATE.ERROR;
@@ -2804,6 +2843,9 @@ async function bootstrap() {
   updateLangButton();
   updateThemeButton();
   renderAccounts();
+  // Pull the updater's current state (non-blocking): restores the badge for
+  // a release the backend already knows, on the lock screen included.
+  loadUpdateState();
   refreshUpdateChrome();
 
   if (initial.locked) {
@@ -2850,9 +2892,8 @@ function finishBoot() {
   // Report the result of an update the previous session handed to the
   // installer — but only after verifying this build really is that version.
   checkPendingUpdate(state.pendingUpdateVersion);
-  // Quietly look for a newer release in the background; a hit only lights
-  // the small badge on the sidebar update icon.
-  setTimeout(checkForUpdatesAuto, 2000);
+  // The backend already runs its immediate update check on startup and
+  // pushes availability changes here; nothing extra is scheduled here.
   if (!state.languageChosen) {
     show("language");
     return;
@@ -2884,6 +2925,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
 window.maildaan = {
   handleExitRequest: function () { requestExit(); },
+  // Pushed by the backend after an automatic check changed update
+  // availability: only lights or clears the sidebar badge.
+  pushUpdateState: function (stateJson) {
+    try {
+      applyBackgroundUpdateState(JSON.parse(stateJson));
+    } catch (e) { /* ignore */ }
+  },
   pushReport: function (reportJson) {
     try {
       const report = JSON.parse(reportJson);
