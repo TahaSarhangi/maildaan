@@ -55,3 +55,6 @@ graphify-out/
 .opencode/
 AGENTS.md
 .graphifyignore
+
+# Private backup of the uncommitted archive-wide security scanner (Package 05 draft)
+private-backup/

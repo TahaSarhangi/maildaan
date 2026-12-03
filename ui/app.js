@@ -158,7 +158,7 @@ function activeAccount() {
 const VIEW_TITLES = {
   archive: "nav.archive", sync: "nav.syncEmails", settings: "nav.settings",
   analytics: "nav.analytics", account: "accounts.add", language: "appName",
-  health: "nav.health",
+  health: "nav.health", messageSecurity: "security.screenTitle",
 };
 
 function show(view, opts) {
@@ -302,6 +302,11 @@ async function applyLanguage(lang) {
     // The workspace keeps its scan results; only the labels re-render.
     loadHealthOverview();
     loadHealthFindings();
+  }
+  if (state.view === "messageSecurity" && securityInspecting) {
+    // The inspection is kept; only the labels and tables re-render.
+    renderSecurityTabs();
+    renderSecurityPane();
   }
   if (state.view === "settings") loadSettingsForms();
   if (state.view === "analytics") {
@@ -1105,6 +1110,9 @@ async function openMessage(id) {
         "</span></div>" + noteBody + "</div>";
   let actionsHtml =
     '<div class="detail-actions">' +
+    '<button class="btn small" id="btnSecurityInspect" title="' +
+      esc(secT("inspect", "Security inspection")) + '">' + icon("shield") +
+      esc(secT("inspect", "Security inspection")) + "</button>" +
     '<button class="btn small detail-star' + (isStarred ? " on" : "") + '" id="btnStar" title="' +
       esc(starLabel) + '" aria-pressed="' + isStarred + '">' + icon("star") +
       esc(starLabel) + "</button>" +
@@ -1143,6 +1151,7 @@ async function openMessage(id) {
   const dlMissing = $("btnDownloadMissingAtt");
   if (dlMissing) dlMissing.addEventListener("click", () => downloadMissingAttachments([id]));
   $("btnSaveEml").addEventListener("click", () => api().saveEml(id).then((r) => fileResult(r)));
+  $("btnSecurityInspect").addEventListener("click", () => openMessageSecurity(id));
   const exportPdf = $("btnExportPdf");
   if (exportPdf) exportPdf.addEventListener("click", () =>
     api().exportMessage(id, "pdf").then((r) => fileResult(r)));
@@ -1241,6 +1250,665 @@ function fileResult(r) {
   if (!r) return;
   if (r.error_key || r.error) { reportError(r); return; }
   toast(esc(t("common.savedToFile", "Saved to:")) + "<br>" + esc(r.path), "success");
+}
+
+/* ------------------------------------------------- email security inspector
+ *
+ * Read-only, offline inspection of ONE archived message, entered from the
+ * message detail toolbar. Everything shown is an observation labelled with
+ * a transparent evidence category - never a verdict, never a severity.
+ * Email-derived strings are always escaped; link destinations are plain
+ * text, never anchors, so nothing extracted from the message can act.
+ */
+
+const SECURITY_TABS = [
+  { id: "overview", key: "tabOverview" },
+  { id: "headers", key: "tabHeaders" },
+  { id: "authentication", key: "tabAuthentication" },
+  { id: "transport", key: "tabTransport" },
+  { id: "sender", key: "tabSender" },
+  { id: "links", key: "tabLinks" },
+  { id: "attachments", key: "tabAttachments" },
+  { id: "integrity", key: "tabIntegrity" },
+  { id: "export", key: "tabExport" },
+];
+
+const SECURITY_CATEGORIES = ["observed_fact", "informational", "attention",
+  "auth_record", "hash_verified", "unavailable"];
+
+const SECURITY_NOTES = {
+  double_extension: "noteDoubleExtension",
+  dangerous_type: "noteDangerousType",
+  masked_name: "noteMaskedName",
+  macro_format: "noteMacroFormat",
+  no_href: "noteNoHref",
+  scheme: "noteScheme",
+  ip_host: "noteIpHost",
+  credentials: "noteCredentials",
+  script_host: "noteScriptHost",
+  text_destination_mismatch: "noteTextDestinationMismatch",
+};
+
+let securityInspecting = null;   // {messageId, inspection, tab}
+let securityPollTimer = null;   // progress poll of the running inspection
+let securityCancelling = false; // user asked to cancel; keep the button disabled
+
+function secPascal(key) {
+  return String(key || "").split("_").filter(Boolean)
+    .map((p) => p[0].toUpperCase() + p.slice(1)).join("");
+}
+
+function secT(key, fallback) {
+  return t("security." + key, fallback);
+}
+
+/* Localized label of one transparent evidence category (never a severity). */
+function secCatLabel(category) {
+  return secT("cat" + secPascal(category), category);
+}
+
+/* Localized label of one stable note key (attachment filename / link). */
+function secNoteLabel(key) {
+  return secT(SECURITY_NOTES[key] || key, key);
+}
+
+function secTable(headers, rows, ltr) {
+  if (!rows.length) return "";
+  const dir = ltr ? ' dir="ltr"' : "";
+  let out = '<div class="security-table-wrap"><table class="security-table"' + dir + ">";
+  out += "<thead><tr>" + headers.map((h) => "<th>" + h + "</th>").join("") + "</tr></thead>";
+  out += "<tbody>" + rows.map((r) => "<tr>" + r.map((c) => "<td>" + c + "</td>").join("") + "</tr>").join("") + "</tbody>";
+  return out + "</table></div>";
+}
+
+function secEmpty(key) {
+  return '<p class="security-empty">' + esc(secT(key, key)) + "</p>";
+}
+
+function secNote(key, fallback) {
+  return '<p class="security-note">' + esc(secT(key, fallback)) + "</p>";
+}
+
+function secBadge(category) {
+  return '<span class="sec-cat sec-cat-' + esc(category) + '">' +
+    esc(secCatLabel(category)) + "</span>";
+}
+
+function secPropList(props) {
+  const entries = Object.entries(props || {});
+  if (!entries.length) return "";
+  return '<div class="sec-props">' + entries.map(([k, v]) =>
+    '<span class="sec-prop"><b>' + esc(k) + "</b>=" + esc(v) + "</span>").join("") + "</div>";
+}
+
+function secHash(value) {
+  if (!value) return '<span class="sec-na">' + esc(secT("notComputed", "—")) + "</span>";
+  return '<code class="sec-hash" dir="ltr">' + esc(value) + "</code>";
+}
+
+async function openMessageSecurity(messageId) {
+  state.openMessageId = messageId;
+  securityInspecting = null;
+  securityCancelling = false;
+  show("messageSecurity");
+  $("securitySubject").textContent = "";
+  const status = $("securityStatus");
+  const content = $("securityContent");
+  content.classList.add("hidden");
+  status.className = "security-status security-loading";
+  status.innerHTML = '<span class="sec-spinner"></span>' +
+    esc(secT("loading", "Inspecting the message…"));
+  const res = await api().inspectMessage(messageId);
+  const err = errorResultHtml(res);
+  if (!res || res.error_key || err) {
+    status.className = "security-status security-error";
+    status.innerHTML = err || esc(secT("notFound", "Message not found."));
+    return;
+  }
+  // The inspection itself runs in the background: hashing a large
+  // attachment set can take seconds, so the user must see live progress
+  // and be able to cancel at any time. Only a completed inspection is
+  // ever rendered.
+  securityPollInspection(messageId);
+}
+
+/* Poll the running inspection until it completes, is cancelled, or is
+ * invalidated by an account switch — never rendering a partial result. */
+function securityPollInspection(messageId) {
+  securityStopPolling();
+  const status = $("securityStatus");
+  const tick = async () => {
+    securityPollTimer = null;
+    // The user may have left the workspace mid-inspection: stop polling
+    // and never render a result into a screen that is no longer shown.
+    if (state.view !== "messageSecurity") return;
+    let snap = null;
+    try { snap = await api().getInspectionProgress(); }
+    catch (exc) { snap = null; }
+    // Locked application (or transport hiccup): keep waiting; the
+    // inspection aborts itself at the next stage boundary.
+    if (!snap || snap.error_key === "lock.locked") {
+      securityPollTimer = setTimeout(tick, 400);
+      return;
+    }
+    if (securityInspecting && securityInspecting.messageId !== messageId) return;
+    // An inspection whose account is no longer active is void.
+    if (snap.account_id != null && state.activeAccountId != null &&
+        String(snap.account_id) !== String(state.activeAccountId)) {
+      securityShowCancelled(messageId, status);
+      return;
+    }
+    if (snap.status === "completed" && snap.result) {
+      securityShowResult(messageId, snap.result);
+      return;
+    }
+    if (snap.status === "cancelled") {
+      securityShowCancelled(messageId, status);
+      return;
+    }
+    if (snap.status === "error") {
+      $("securityContent").classList.add("hidden");
+      status.className = "security-status security-error";
+      status.innerHTML = '<p>' + esc(snap.error_key
+        ? t(snap.error_key, snap.error_key)
+        : secT("inspectionFailed", "The inspection could not be completed.")) +
+        "</p>";
+      return;
+    }
+    securityShowProgress(status, snap);
+    securityPollTimer = setTimeout(tick, 200);
+  };
+  securityPollTimer = setTimeout(tick, 200);
+}
+
+function securityStopPolling() {
+  if (securityPollTimer) { clearTimeout(securityPollTimer); securityPollTimer = null; }
+}
+
+function securityShowProgress(status, snap) {
+  const pct = Math.max(0, Math.min(100, Math.round(snap.percent || 0)));
+  status.className = "security-status security-loading";
+  status.innerHTML = '<div class="security-progress">' +
+    '<div class="security-progress-head"><span class="sec-spinner"></span>' +
+      '<span class="security-stage">' +
+        esc(t(snap.stage_key || "security.loading",
+              secT("loading", "Inspecting the message…"))) + "</span>" +
+      '<b class="security-pct">' + toDigits(pct) + "%</b></div>" +
+    '<div class="progress-track"><div class="progress-fill" style="width:' +
+      pct + '%"></div></div>' +
+    '<div class="security-progress-foot">' +
+      '<span class="security-elapsed">' + esc(secT("elapsed", "Elapsed")) + ": " +
+        esc(formatDuration(snap.elapsed_seconds || 0)) + "</span>" +
+      '<button class="btn btn-danger" id="btnSecurityCancel">' +
+        esc(secT("cancel", "Cancel")) + "</button></div></div>";
+  const btn = $("btnSecurityCancel");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      securityCancelling = true;
+      api().cancelInspection();
+      btn.disabled = true;
+    });
+    if (securityCancelling) btn.disabled = true;
+  }
+}
+
+function securityShowResult(messageId, insp) {
+  securityStopPolling();
+  securityCancelling = false;
+  securityInspecting = { messageId, inspection: insp, tab: "overview" };
+  const status = $("securityStatus");
+  status.className = "security-status hidden";
+  status.innerHTML = "";
+  $("securitySubject").textContent = insp.subject ||
+    t("viewer.noSubject", "(No subject)");
+  $("securityContent").classList.remove("hidden");
+  renderSecurityTabs();
+  renderSecurityPane();
+}
+
+function securityShowCancelled(messageId, status) {
+  securityStopPolling();
+  securityCancelling = false;
+  securityInspecting = null;
+  $("securityContent").classList.add("hidden");
+  status.className = "security-status security-error";
+  status.innerHTML = '<p>' + esc(secT("cancelled",
+    "The inspection was cancelled. No partial result is shown.")) + "</p>" +
+    '<button class="btn" id="btnSecurityRetry">' +
+      esc(secT("retry", "Inspect again")) + "</button>";
+  const btn = $("btnSecurityRetry");
+  if (btn) btn.addEventListener("click", () => openMessageSecurity(messageId));
+}
+
+function securityBackToMessage() {
+  securityStopPolling();
+  const id = securityInspecting ? securityInspecting.messageId : state.openMessageId;
+  securityInspecting = null;
+  if (id != null) { goArchive(); openMessage(id); }
+  else goArchive();
+}
+
+function renderSecurityTabs() {
+  const bar = $("securityTabs");
+  if (!securityInspecting) return;
+  bar.innerHTML = SECURITY_TABS.map((tab) => {
+    const on = securityInspecting.tab === tab.id;
+    return '<button type="button" class="security-tab' + (on ? " on" : "") +
+      '" data-sec-tab="' + tab.id + '" role="tab" aria-selected="' + on + '">' +
+      esc(secT(tab.key, tab.id)) + "</button>";
+  }).join("");
+  bar.querySelectorAll("[data-sec-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      securityInspecting.tab = btn.getAttribute("data-sec-tab");
+      renderSecurityTabs();
+      renderSecurityPane();
+    });
+  });
+}
+
+function renderSecurityPane() {
+  if (!securityInspecting) return;
+  const insp = securityInspecting.inspection;
+  const pane = $("securityPanes");
+  const fn = {
+    overview: securityPaneOverview, headers: securityPaneHeaders,
+    authentication: securityPaneAuthentication, transport: securityPaneTransport,
+    sender: securityPaneSender, links: securityPaneLinks,
+    attachments: securityPaneAttachments, integrity: securityPaneIntegrity,
+    export: securityPaneExport,
+  }[securityInspecting.tab] || securityPaneOverview;
+  pane.innerHTML = '<div class="security-pane card">' + fn(insp) + "</div>";
+  if (securityInspecting.tab === "headers") wireSecurityHeadersTools(insp);
+  const exportBtn = $("btnSecurityExport");
+  if (exportBtn) exportBtn.addEventListener("click", onSecurityExport);
+}
+
+/* ---- Overview: message facts, category counts, every observation ------- */
+function securityPaneOverview(insp) {
+  const label = (key, fallback) => "<b>" + esc(secT(key, fallback)) + "</b>";
+  const facts = [
+    ["subject", "Subject", insp.subject || t("viewer.noSubject", "(No subject)")],
+    ["dateUtc", "Date (UTC)", insp.date_utc || "—"],
+    ["messageId", "Archive ID", toDigits(insp.message_id)],
+    ["archivedComplete", "Archived complete", secT(insp.complete ? "yes" : "no", insp.complete ? "yes" : "no")],
+    ["referenceHash", "Reference content hash", insp.content_hash],
+    ["generatedAt", "Inspection time", toDigits(insp.generated_at) + " UTC"],
+  ];
+  let out = '<h3 class="sec-pane-title">' + esc(secT("messageFacts", "Message facts")) + "</h3>";
+  out += '<div class="sec-facts">';
+  facts.forEach(([key, fallback, value]) => {
+    out += '<div class="sec-kv"><span>' + esc(secT(key, fallback)) +
+      '</span><span dir="auto">' + esc(value) + "</span></div>";
+  });
+  out += "</div>";
+  out += '<h3 class="sec-pane-title">' + esc(secT("categoryCounts", "Observation counts by evidence category")) + "</h3>";
+  out += '<div class="sec-counts">';
+  SECURITY_CATEGORIES.forEach((cat) => {
+    out += '<div class="sec-count">' + secBadge(cat) +
+      '<b>' + toDigits((insp.counts || {})[cat] || 0) + "</b></div>";
+  });
+  out += "</div>";
+  out += '<h3 class="sec-pane-title">' + esc(secT("observationsTitle", "Observations")) + "</h3>";
+  const rows = (insp.observations || []).map((o) => [
+    toDigits(o.id), secBadge(o.category), esc(o.title), esc(o.detail),
+  ]);
+  if (!rows.length) out += secEmpty("noObservations");
+  else out += secTable(
+    [esc(secT("colNumber", "#")), esc(secT("colCategory", "Category")),
+     esc(secT("colTitle", "Observation")), esc(secT("colDetail", "Detail"))],
+    rows);
+  return out;
+}
+
+/* ---- Headers: raw byte-exact block + decoded pairs -------------------- */
+function securityPaneHeaders(insp) {
+  const headers = insp.headers || {};
+  let out = secNote("headersNote", "");
+  // User-accessible affordances over the decoded table: a live filter and
+  // a copy of the raw block (no re-render, so focus is never lost).
+  out += '<div class="sec-headers-tools">';
+  out += '<input type="search" id="secHeaderSearch" class="form-input"' +
+    ' placeholder="' + esc(secT("searchHeaders", "Search headers…")) +
+    '" autocomplete="off">';
+  out += '<button class="btn" id="btnSecCopyHeaders">' +
+    esc(secT("copyHeaders", "Copy raw header block")) + "</button>";
+  out += '<span class="sec-search-count" id="secHeaderCount"></span>';
+  out += "</div>";
+  out += '<details class="sec-raw"><summary>' + esc(secT("rawHeaders", "Raw header block")) +
+    "</summary><pre dir=\"ltr\">" + esc(headers.raw || "") + "</pre></details>";
+  if (!headers.pairs || !headers.pairs.length) {
+    out += secEmpty(headers.raw ? "noHeaders" : "emlUnavailable");
+    return out;
+  }
+  out += '<h3 class="sec-pane-title">' + esc(secT("decodedHeaders", "Decoded headers")) +
+    " (" + toDigits(headers.count || headers.pairs.length) + ")</h3>";
+  out += secTable(
+    [esc(secT("colHeaderName", "Header")), esc(secT("colHeaderValue", "Decoded value"))],
+    headers.pairs.map((p) => [esc(p.name), esc(p.value)]),
+    true);
+  return out;
+}
+
+/* Wire the header filter (row hiding, never a re-render) and the raw
+ * block copy of one rendered headers pane. */
+function wireSecurityHeadersTools(insp) {
+  const search = $("secHeaderSearch");
+  const count = $("secHeaderCount");
+  const rows = document.querySelectorAll(
+    "#securityPanes .security-table tbody tr");
+  const total = rows.length;
+  const apply = (q) => {
+    const needle = (q || "").trim().toLowerCase();
+    let shown = 0;
+    rows.forEach((tr) => {
+      const hit = !needle ||
+        tr.textContent.toLowerCase().indexOf(needle) !== -1;
+      tr.style.display = hit ? "" : "none";
+      if (hit) shown++;
+    });
+    if (count) count.textContent = !needle ? "" :
+      toDigits(shown) + " / " + toDigits(total);
+  };
+  if (search) search.addEventListener("input", () => apply(search.value));
+  const copy = $("btnSecCopyHeaders");
+  if (copy) copy.addEventListener("click", async () => {
+    const raw = ((insp.headers || {}).raw || "");
+    try {
+      await navigator.clipboard.writeText(raw);
+      toast(esc(secT("copyDone", "Header block copied.")), "success");
+    } catch (exc) {
+      toast(esc(secT("copyFailed",
+        "Copying is not available in this window.")), "error");
+    }
+  });
+}
+
+/* ---- Authentication: recorded results, never verified here ------------- */
+function securityPaneAuthentication(insp) {
+  const auth = insp.authentication || {};
+  let out = secNote("authNote", "");
+  const results = auth.auth_results || [];
+  const spfs = auth.received_spf || [];
+  const dkims = auth.dkim_signatures || [];
+  const arc = auth.arc || {};
+  const arcSets = arc.authentication_results || [];
+  const arcSigs = arc.message_signatures || [];
+  const arcSeals = arc.seals || [];
+  if (!results.length && !spfs.length && !dkims.length &&
+      !arcSets.length && !arcSigs.length && !arcSeals.length) {
+    out += secEmpty("noAuth");
+    return out;
+  }
+  out += '<h3 class="sec-pane-title">' + esc(secT("authResults", "Authentication-Results")) + "</h3>";
+  if (results.length) {
+    out += secTable(
+      [esc(secT("colAuthserv", "Authserv ID")), esc(secT("colMethod", "Method")),
+       esc(secT("colResult", "Result")), esc(secT("colReason", "Reason")),
+       esc(secT("colProps", "Properties"))],
+      results.map((e) => [esc(e.authserv_id), esc(e.method), esc(e.result),
+        esc(e.reason), secPropList(e.props)]),
+      true);
+  } else out += secEmpty("noAuth");
+  out += '<h3 class="sec-pane-title">' + esc(secT("receivedSpf", "Received-SPF")) + "</h3>";
+  if (spfs.length) {
+    out += secTable(
+      [esc(secT("colResult", "Result")), esc(secT("colComment", "Comment")),
+       esc(secT("colProps", "Properties"))],
+      spfs.map((s) => [esc(s.result), esc(s.comment), secPropList(s.params)]),
+      true);
+  } else out += secEmpty("noAuth");
+  out += '<h3 class="sec-pane-title">' + esc(secT("dkimSignatures", "DKIM-Signature")) + "</h3>";
+  if (dkims.length) {
+    out += secNote("dkimNote", "");
+    const dkimRows = [];
+    dkims.forEach((tags, i) => {
+      Object.keys(tags || {}).sort().forEach((tag) => {
+        dkimRows.push([toDigits(i + 1), esc(tag), esc(tags[tag])]);
+      });
+    });
+    out += secTable(
+      [esc(secT("colSignature", "Signature")), esc(secT("colTag", "Tag")),
+       esc(secT("colValue", "Declared value"))],
+      dkimRows, true);
+  } else out += secEmpty("noAuth");
+  // ARC: every header is a claim written by one forwarding server. The
+  // chain is displayed exactly as recorded; the seal and signature that
+  // would bind it are declared tags only and are never verified offline.
+  if (arcSets.length || arcSigs.length || arcSeals.length) {
+    out += '<h3 class="sec-pane-title">' +
+      esc(secT("arcChain", "ARC chain (recorded, never verified)")) + "</h3>";
+    out += secNote("arcNote", "");
+    if (arcSets.length) {
+      arcSets.forEach((set) => {
+        out += '<h4 class="sec-subtitle">' +
+          esc(secT("arcInstance", "ARC-Authentication-Results — instance")) +
+          " " + toDigits(set.instance == null ? 0 : set.instance) +
+          (set.authserv_id ? " (" + esc(set.authserv_id) + ")" : "") + "</h4>";
+        if ((set.results || []).length) {
+          out += secTable(
+            [esc(secT("colMethod", "Method")), esc(secT("colResult", "Result")),
+             esc(secT("colReason", "Reason")), esc(secT("colProps", "Properties"))],
+            set.results.map((e) => [esc(e.method), esc(e.result),
+              esc(e.reason), secPropList(e.props)]),
+            true);
+        } else out += secEmpty("noAuth");
+      });
+    } else out += secEmpty("noArcResults");
+    out += '<h4 class="sec-subtitle">' +
+      esc(secT("arcMessageSignature", "ARC-Message-Signature (declared tags)")) + "</h4>";
+    if (arcSigs.length) {
+      const sigRows = [];
+      arcSigs.forEach((tags, i) => {
+        Object.keys(tags || {}).sort().forEach((tag) => {
+          sigRows.push([toDigits(i + 1), esc(tag), esc(tags[tag])]);
+        });
+      });
+      out += secTable(
+        [esc(secT("colSignature", "Signature")), esc(secT("colTag", "Tag")),
+         esc(secT("colValue", "Declared value"))],
+        sigRows, true);
+    } else out += secEmpty("noArcSignature");
+    out += '<h4 class="sec-subtitle">' +
+      esc(secT("arcSeal", "ARC-Seal (declared tags)")) + "</h4>";
+    if (arcSeals.length) {
+      const sealRows = [];
+      arcSeals.forEach((tags, i) => {
+        Object.keys(tags || {}).sort().forEach((tag) => {
+          sealRows.push([toDigits(i + 1), esc(tag), esc(tags[tag])]);
+        });
+      });
+      out += secTable(
+        [esc(secT("colSignature", "Signature")), esc(secT("colTag", "Tag")),
+         esc(secT("colValue", "Declared value"))],
+        sealRows, true);
+    } else out += secEmpty("noArcSeal");
+  }
+  return out;
+}
+
+/* ---- Transport path: the Recorded chain, read bottom-up --------------- */
+function secGapText(seconds) {
+  if (seconds == null || isNaN(seconds)) return "—";
+  let v = Math.round(Math.abs(seconds));
+  const body = v < 60 ? (v + " s")
+    : v < 3600 ? (Math.floor(v / 60) + " min " + (v % 60) + " s")
+    : (Math.floor(v / 3600) + " h " + Math.floor((v % 3600) / 60) + " min");
+  return seconds < 0 ? "−" + body : body;
+}
+
+function securityPaneTransport(insp) {
+  const transport = insp.transport || {};
+  const hops = transport.hops || [];
+  let out = secNote("transportNote", "");
+  if (!hops.length) {
+    out += secEmpty("noHops");
+    return out;
+  }
+  // Total elapsed time between the newest and the oldest dated hop.
+  // Hops without an explicit UTC offset cannot be placed on a timeline
+  // and never count towards it.
+  if (transport.dated_count != null) {
+    out += '<p class="sec-result">' +
+      esc(secT("transportDated", "Dated hops")) + ": <b>" +
+      toDigits(transport.dated_count) + " / " + toDigits(hops.length) + "</b>";
+    if (transport.span_text && transport.span_text !== "—") {
+      out += '<span class="sec-span"> · ' +
+        esc(secT("transportSpan", "Newest to oldest hop")) + ": <b>" +
+        esc(transport.span_text) + "</b></span>";
+    }
+    out += "</p>";
+  }
+  out += secTable(
+    [esc(secT("colHop", "Hop")), esc(secT("colFrom", "From")),
+     esc(secT("colBy", "By")), esc(secT("colWith", "With")),
+     esc(secT("colFor", "For")), esc(secT("colId", "Id")),
+     esc(secT("colDate", "Date")), esc(secT("colDateUtc", "Date (UTC)")),
+     esc(secT("colInterval", "Interval since newer hop")),
+     esc(secT("colComments", "Comments"))],
+    hops.map((h, i) => [toDigits(i + 1), esc(h.from), esc(h.by), esc(h.with),
+      esc(h.for), esc(h.id), esc(h.date), esc(h.date_utc || "—"),
+      // A negative interval only means the two servers' clocks disagreed.
+      secGapText(h.gap_seconds),
+      esc((h.comments || []).join("; "))]),
+    true);
+  return out;
+}
+
+/* ---- Sender analysis: From/Sender/Reply-To/Return-Path compared -------- */
+function securityPaneSender(insp) {
+  const rows = (insp.sender || {}).rows || [];
+  let out = secNote("senderNote", "");
+  if (!rows.length) {
+    out += secEmpty("noSender");
+    return out;
+  }
+  out += secTable(
+    [esc(secT("colHeader", "Header")), esc(secT("colRecordedValue", "Recorded value")),
+     esc(secT("colDisplayName", "Display name")), esc(secT("colAddress", "Address")),
+     esc(secT("colDomain", "Domain"))],
+    rows.map((r) => [esc(r.header), esc(r.value), esc(r.name), esc(r.address),
+      esc(r.domain)]),
+    true);
+  return out;
+}
+
+/* ---- Links and domains: destinations as inert text -------------------- */
+function securityPaneLinks(insp) {
+  const links = insp.links || {};
+  const anchors = links.anchors || [];
+  const plain = links.plain_urls || [];
+  let out = secNote("linksNote", "");
+  if (!anchors.length && !plain.length) {
+    out += secEmpty("noLinks");
+    return out;
+  }
+  if (anchors.length) {
+    out += '<h3 class="sec-pane-title">' + esc(secT("tabLinks", "Links and Domains")) + "</h3>";
+    out += secTable(
+      [esc(secT("colVisibleText", "Visible text")),
+       esc(secT("colDestination", "Destination")),
+       esc(secT("colNotes", "Notes"))],
+      anchors.map((a) => [esc(a.text),
+        // Inert by construction: plain text, never an anchor element.
+        esc(a.href),
+        (a.notes || []).map((n) => esc(secNoteLabel(n))).join(", ")]),
+      true);
+  } else out += secEmpty("noAnchors");
+  out += '<h3 class="sec-pane-title">' + esc(secT("plainUrls", "Bare URLs in the plain-text body")) + "</h3>";
+  if (plain.length) {
+    out += '<ul class="sec-plain-list" dir="ltr">' +
+      plain.map((u) => "<li>" + esc(u) + "</li>").join("") + "</ul>";
+  } else out += secEmpty("noLinks");
+  return out;
+}
+
+/* ---- Attachments: filename observations and observed hashes ----------- */
+function securityPaneAttachments(insp) {
+  const attachments = insp.attachments || [];
+  let out = secNote("attachmentsNote", "");
+  if (!attachments.length) {
+    out += secEmpty("noAttachments");
+    return out;
+  }
+  out += secTable(
+    [esc(secT("colFilename", "Filename")), esc(secT("colMimeType", "Type")),
+     esc(secT("colSize", "Size")), esc(secT("colStatus", "Status")),
+     esc(secT("colObservedHash", "Observed SHA-256")),
+     esc(secT("colNotes", "Notes"))],
+    attachments.map((a) => [esc(a.filename), esc(a.mime_type),
+      toDigits(a.size == null ? "—" : a.size), esc(a.status), secHash(a.sha256),
+      (a.notes || []).map((n) => esc(secNoteLabel(n))).join(", ")]),
+    true);
+  return out;
+}
+
+/* ---- Integrity: the stored EML against its reference hash ------------- */
+function securityPaneIntegrity(insp) {
+  const integ = insp.integrity || {};
+  const comparison = integ.comparison === "match"
+    ? '<span class="sec-compare sec-match">' + esc(secT("statusMatch", "match")) + "</span>"
+    : integ.comparison === "mismatch"
+      ? '<span class="sec-compare sec-mismatch">' + esc(secT("statusMismatch", "mismatch")) + "</span>"
+      : '<span class="sec-compare sec-na">' + esc(secCatLabel("unavailable")) + "</span>";
+  let out = secNote("integrityNote", "");
+  if (integ.comparison === "match") out += '<p class="sec-result">' + esc(secT("integrityMatch", "")) + "</p>";
+  if (integ.comparison === "mismatch") out += '<p class="sec-result">' + esc(secT("integrityMismatch", "")) + "</p>";
+  const facts = [
+    ["colEmlPath", "Archive path", integ.relpath || "—"],
+    ["colSize", "Size (bytes)", integ.size == null ? "—" : toDigits(integ.size)],
+    ["colObservedHash", "Observed SHA-256", integ.sha256],
+    ["secReferenceHash", "Reference hash", integ.reference_hash],
+    ["colComparison", "Comparison", comparison],
+    ["colStatus", "Status", integ.status],
+  ];
+  out += '<div class="sec-facts">';
+  facts.forEach(([key, fallback, value]) => {
+    out += '<div class="sec-kv"><span>' + esc(secT(key, fallback)) +
+      '</span><span dir="auto">' + (typeof value === "string" && value.startsWith("<")
+        ? value : esc(value)) + "</span></div>";
+  });
+  out += "</div>";
+  if (integ.error) {
+    out += '<p class="sec-result sec-na">' + esc(secT("colStatus", "Status")) + ": " +
+      esc(integ.error) + "</p>";
+  }
+  if (!insp.complete) out += '<p class="sec-result sec-na">' + esc(secT("incompleteMessage", "")) + "</p>";
+  return out;
+}
+
+/* ---- Security report export ------------------------------------------- */
+function securityPaneExport(insp) {
+  let out = '<h3 class="sec-pane-title">' + esc(secT("exportSection", "Security report export")) + "</h3>";
+  out += secNote("exportNote", "");
+  out += '<button class="btn btn-primary" id="btnSecurityExport">' + icon("sheet") +
+    esc(secT("exportReport", "Export Excel report")) + "</button>";
+  out += '<div id="securityExportResult" class="security-export-result"></div>';
+  out += '<p class="security-empty">' + esc(toDigits((insp.observations || []).length) + " " +
+    secT("observationsTitle", "Observations")) + "</p>";
+  return out;
+}
+
+async function onSecurityExport() {
+  const btn = $("btnSecurityExport");
+  if (!btn || !securityInspecting) return;
+  btn.disabled = true;
+  const id = securityInspecting.messageId;
+  try {
+    const res = await api().exportMessageSecurityReport(
+      id, JSON.stringify({ lang: state.lang }));
+    const box = $("securityExportResult");
+    const err = errorResultHtml(res);
+    if (!res) { /* user cancelled the Save As dialog: silent */ }
+    else if (err && box) box.innerHTML = err;
+    else if (err) reportError(res);
+    else {
+      if (box) box.innerHTML = '<p class="security-export-ok">' +
+        esc(secT("exportDone", "Security report saved.")) + "</p>";
+      toast(esc(secT("exportDone", "Security report saved.")), "success");
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* --------------------------------------------------------------------- sync */
@@ -1817,6 +2485,7 @@ function bindHealthButtons() {
     ]);
   });
   $("btnHealthExport").addEventListener("click", onHealthExport);
+  $("btnSecurityBack").addEventListener("click", securityBackToMessage);
   $("healthFilterCategory").addEventListener("change", () => {
     state.health.category = $("healthFilterCategory").value;
     state.health.page = 1;

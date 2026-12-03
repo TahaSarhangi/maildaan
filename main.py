@@ -30,6 +30,7 @@ import health
 import imap_sync
 import imaptls
 import search
+import security
 import storage
 import updater
 
@@ -110,6 +111,16 @@ class AppApi:
         self.health_account_id = None
         self.last_health = None
         self.last_report = None
+        # Email Security Inspector: one message inspection at a time, run
+        # in the background like a health scan so the user sees live
+        # progress and can cancel it. The last completed result (per
+        # account and message, in memory only) is what the report export
+        # builds from — never a frontend-supplied result.
+        self.last_inspection = None
+        self.inspection_state = None
+        self.inspection_cancel = None
+        self.inspection_thread = None
+        self.inspection_account_id = None
         self.bootstrapped = False  # set by getInitialState (frontend live)
         self._password = ""  # in-memory only, cleared when sync ends
         self._lock = threading.Lock()
@@ -304,6 +315,12 @@ class AppApi:
                 self.health_account_id == account_id:
             self._abort_health("account removal")
             self.last_health = None
+        if self.inspection_running() and \
+                self.inspection_account_id == account_id:
+            self._abort_inspection("account removal")
+        # Any held inspection of this account is void once the account
+        # (and possibly its data) is removed.
+        self.last_inspection = None
         bytes_deleted = 0
         if delete_data:
             try:
@@ -384,6 +401,18 @@ class AppApi:
             return {"error_key": "common.internalError"}
         if not isinstance(ids, list) or not ids:
             return {"error_key": "viewer.deleteNoneSelected"}
+        # An inspection (running or held) of a message the user asked to
+        # delete is void: its EML and attachment files may disappear, and
+        # the report export must never describe a message the archive no
+        # longer holds.
+        if self.inspection_running() and self.inspection_state and \
+                self.inspection_state.account_id == account["id"] and \
+                self.inspection_state.message_id in ids:
+            self._abort_inspection("message deleted")
+        if self.last_inspection and \
+                self.last_inspection.get("account_id") == account["id"] and \
+                self.last_inspection.get("message_id") in ids:
+            self.last_inspection = None
         folder = int(folder_id) if folder_id else None
         with storage.ArchiveDB(paths["db"]) as db:
             result = db.delete_messages(ids, folder_id=folder)
@@ -426,6 +455,12 @@ class AppApi:
             # account's findings can ever be served.
             self._abort_health("account switch")
             self.last_health = None
+        if self.inspection_running():
+            # Same rule for an ongoing message inspection: partial or
+            # completed results of the previous account must not survive
+            # the switch.
+            self._abort_inspection("account switch")
+        self.last_inspection = None
         account = accounts.get_account(account_id)
         if account is None:
             return {"error_key": "accounts.notFound"}
@@ -447,6 +482,14 @@ class AppApi:
         # blocked) the moment a synchronization needs the same files.
         if self.health_scan_running():
             self._abort_health("synchronization started")
+        if self.inspection_running() and \
+                self.inspection_account_id == account_id:
+            # A sync can insert, complete, merge or delete message rows, so
+            # an ongoing inspection of the same archive is void.
+            self._abort_inspection("synchronization started")
+        if self.last_inspection and \
+                self.last_inspection.get("account_id") == account_id:
+            self.last_inspection = None
         account = accounts.get_account(account_id)
         if account is None:
             return {"error_key": "accounts.notFound"}
@@ -558,6 +601,33 @@ class AppApi:
         active = self.settings.get("active_account_id")
         if active and str(active) != str(account_id):
             return "active account changed"
+        return None
+
+    # ------------------------------------------------------- security inspector
+
+    def inspection_running(self) -> bool:
+        return bool(self.inspection_thread and
+                    self.inspection_thread.is_alive())
+
+    def _abort_inspection(self, reason: str = "") -> None:
+        """Cancel an ongoing inspection. Inspections are read-only, so
+        cancelling is always safe: no partial result is ever published."""
+        if self.inspection_cancel:
+            self.inspection_cancel.set()
+        if reason:
+            logger.info("message inspection cancelled (%s)", reason)
+
+    def _inspection_abort_reason(self, account_id):
+        """Why an ongoing inspection must stop, or None. Mirrors the health
+        scan guard: an inspection must never outlive the account it reads,
+        the application lock, or a synchronization that changes the archive."""
+        if self._locked():
+            return "application locked"
+        active = self.settings.get("active_account_id")
+        if active and str(active) != str(account_id):
+            return "active account changed"
+        if self.sync_running() and self.sync_account_id == account_id:
+            return "synchronization started"
         return None
 
     @requires_unlock
@@ -958,6 +1028,141 @@ class AppApi:
                     "error_detail": str(exc)}
         return {"path": target}
 
+    # --------------------------------------------- message security inspector
+
+    @requires_unlock
+    @user_facing
+    def inspectMessage(self, message_id):
+        """Security inspection of ONE archived message (read-only, offline).
+
+        Everything the inspector reports is an observation labelled with a
+        transparent evidence category; no SPF/DKIM/DMARC check is ever
+        re-run here, no network lookup happens, and no archive file is
+        modified. The inspection itself runs in the background — hashing a
+        large attachment set can take seconds — so the frontend polls
+        ``getInspectionProgress`` and may cancel at any time. Only a
+        completed inspection is held server-side for the report export.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                msg = db.get_message(int(message_id))
+        except (TypeError, ValueError):
+            return {"error_key": "viewer.notFound"}
+        if not msg:
+            return {"error_key": "viewer.notFound"}
+        if self.inspection_running():
+            # One inspection at a time; the previous one is read-only, so
+            # dropping it is always safe.
+            self._abort_inspection("another message selected")
+        self.inspection_cancel = threading.Event()
+        state = security.InspectionState()
+        state.begin(msg["id"], account["id"])
+        self.inspection_state = state
+        self.inspection_account_id = account["id"]
+
+        def progress(name, done=None, total=None):
+            state.stage(name, done, total)
+            reason = self._inspection_abort_reason(account["id"])
+            if reason:
+                self._abort_inspection(reason)
+                # Whatever voided this inspection (a sync that can change
+                # rows, an account switch, a lock) also voids any held
+                # result of the same account: it may no longer describe
+                # the archive, and the export must never build from it.
+                self.last_inspection = None
+
+        def run():
+            try:
+                result = security.inspect_message(
+                    msg, paths["root"], cancel=self.inspection_cancel,
+                    progress=progress)
+            except security.InspectionCancelled:
+                state.finish("cancelled")
+            except Exception:
+                logger.error("message inspection crashed\n%s",
+                             traceback.format_exc())
+                state.finish("error", None, "internal error")
+            else:
+                state.finish("completed", result)
+                self.last_inspection = {"account_id": account["id"],
+                                        "message_id": msg["id"],
+                                        "result": result}
+            finally:
+                self.inspection_account_id = None
+
+        self.inspection_thread = threading.Thread(
+            target=run, name="maildaan-inspection", daemon=True)
+        self.inspection_thread.start()
+        return {"ok": True, "message_id": msg["id"]}
+
+    @requires_unlock
+    def getInspectionProgress(self):
+        """Snapshot of the running (or last finished) message inspection.
+        The completed result travels in the snapshot, so the frontend
+        never holds an inspection it cannot re-derive."""
+        if self.inspection_state:
+            snapshot = self.inspection_state.snapshot()
+            snapshot["inspection_account_id"] = self.inspection_account_id
+            return snapshot
+        return {"running": False, "status": "idle", "stage_key": "",
+                "percent": 0, "message_id": None, "account_id": None,
+                "elapsed_seconds": 0, "result": None, "error_key": "",
+                "inspection_account_id": None}
+
+    @requires_unlock
+    def cancelInspection(self):
+        self._abort_inspection("user request")
+        return {"ok": True}
+
+    @requires_unlock
+    @user_facing
+    def exportMessageSecurityReport(self, message_id, options_json):
+        """Bilingual Excel workbook of one message's security inspection.
+
+        Exports the inspection held server-side, so the workbook can never
+        be built from a stale or frontend-supplied result.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            message_id = int(message_id)
+        except (TypeError, ValueError):
+            return {"error_key": "viewer.notFound"}
+        held = self.last_inspection
+        if not held or held.get("account_id") != account["id"] or \
+                held.get("message_id") != message_id:
+            # No inspection of this message exists yet, or it belonged to
+            # another account: never export a result that is not current.
+            return {"error_key": "security.notInspected"}
+        if self.inspection_running() and self.inspection_state and \
+                self.inspection_state.message_id == message_id and \
+                self.inspection_state.account_id == account["id"]:
+            # This very message is being re-inspected: the held result is
+            # now stale, so it must not be exported.
+            return {"error_key": "security.alreadyRunning"}
+        options = self._parse_options(options_json)
+        lang = (options.get("lang") or
+                config.load_settings().get("language") or "en")
+        subject = held["result"].get("subject") or "message"
+        default = storage.safe_filename(subject, "message")[:110]
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = dialogs.save_dialog(
+            "MailDaan", f"maildaan-security-{default}-{stamp}.xlsx",
+            extension="xlsx")
+        if not target:
+            return None
+        try:
+            export.build_message_security_report(held["result"], target, lang)
+        except (OSError, ValueError) as exc:
+            logger.warning("security report export failed: %s", exc)
+            return {"error_key": "common.saveFailed",
+                    "error_detail": str(exc)}
+        return {"path": target}
+
     @requires_unlock
     @user_facing
     def exportMessage(self, message_id, fmt):
@@ -995,6 +1200,14 @@ class AppApi:
         # observing the download: it is cancelled instead of racing it.
         if self.health_scan_running() and self.health_account_id == account["id"]:
             self._abort_health("attachment download started")
+        # Same for an inspection: the download changes rows and payload
+        # files, so its observations would describe pre-download state.
+        if self.inspection_running() and \
+                self.inspection_account_id == account["id"]:
+            self._abort_inspection("attachment download started")
+        if self.last_inspection and \
+                self.last_inspection.get("account_id") == account["id"]:
+            self.last_inspection = None
         host = account.get("imap_host")
         username = account.get("email")
         port = account.get("imap_port") or 993

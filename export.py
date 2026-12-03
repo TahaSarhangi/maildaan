@@ -2110,3 +2110,588 @@ def build_health_report(payload: dict, lang: str, account, path: str) -> dict:
         "observations": len(ctx["health"].get("observations") or []),
         "sheets": [ws.title for ws in wb.worksheets],
     }
+
+
+# ------------------------------------------------------- message security report
+
+def _sec_label(key, style, default=""):
+    """Localized workbook label for one inspector key."""
+    return style.t.get(key, default or key)
+
+
+def _sec_category(key, style):
+    """Localized name of one transparent evidence category."""
+    return _sec_label("secCat" + _health_pascal(key), style, str(key))
+
+
+def _sec_note(key, style):
+    """Localized name of one stable filename/link note key."""
+    return _sec_label("secNote" + _health_pascal(key), style, str(key))
+
+
+def _sec_sheet(wb, style, key, default):
+    ws = wb.create_sheet(_sec_label(key, style, default)[:31])
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    return ws
+
+
+def _sec_empty(ws, row, style, ncols, text):
+    _value_cell(ws, row, 1, text, style, wrap=True)
+    ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                   end_column=ncols)
+    return row + 1
+
+
+def _sec_note_row(ws, row, style, ncols, text):
+    """One wrapped explanatory line spanning the sheet (no merged band)."""
+    cell = _value_cell(ws, row, 1, text, style, wrap=True)
+    cell.font = style.subtitle
+    ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                   end_column=ncols)
+    return row + 1
+
+
+def _write_security_overview(wb, style, inspection):
+    t = style.t
+    ws = _sec_sheet(wb, style, "secSheetOverview", "Overview")
+    ncols = 4
+    counts = inspection.get("counts") or {}
+    no_subject = _sec_label("secNoSubject", style, "(no subject)")
+    row = _title_block(ws, style, [
+        _sec_label("secReportTitle", style,
+                   "MailDaan Message Security Inspection"),
+        _sec_label("secSubtitle", style,
+                   "Offline inspection of one archived message: "
+                   "observations, not verdicts"),
+        f"{_sec_label('secSubject', style, 'Subject')}: "
+        f"{inspection.get('subject') or no_subject}",
+        f"{_sec_label('secGeneratedAt', style, 'Inspection time')}: "
+        f"{inspection.get('generated_at') or ''} UTC",
+    ], ncols)
+
+    row = _section(ws, row, _sec_label("secFacts", style, "Message facts"),
+                   style, ncols)
+    facts = [
+        (_sec_label("secSubject", style, "Subject"),
+         inspection.get("subject") or no_subject),
+        (_sec_label("secDate", style, "Date (UTC)"),
+         inspection.get("date_utc") or ""),
+        (_sec_label("secMessageId", style, "Archive message ID"),
+         inspection.get("message_id")),
+        (_sec_label("secArchivedComplete", style, "Archived complete"),
+         _sec_label("secYes" if inspection.get("complete") else "secNo",
+                    style, "yes" if inspection.get("complete") else "no")),
+        (_sec_label("secReferenceHash", style, "Reference content hash"),
+         inspection.get("content_hash") or ""),
+    ]
+    for label, value in facts:
+        row = _kv_row(ws, row, label, value, style,
+                      value_is_number=isinstance(value, int))
+
+    row += 1
+    row = _section(ws, row, _sec_label("secCategoryCounts", style,
+                                       "Observation counts by evidence category"),
+                   style, ncols)
+    for category in ("observed_fact", "informational", "attention",
+                     "auth_record", "hash_verified", "unavailable"):
+        row = _kv_row(ws, row, _sec_category(category, style),
+                      counts.get(category, 0), style, value_is_number=True)
+
+    row += 1
+    row = _section(ws, row, _sec_label("secObservations", style,
+                                       "Observations"),
+                   style, ncols)
+    observations = inspection.get("observations") or []
+    headers = [_sec_label("secColNumber", style, "#"),
+               _sec_label("secColCategory", style, "Category"),
+               _sec_label("secColTitle", style, "Observation"),
+               _sec_label("secColDetail", style, "Detail")]
+    _write_header(ws, row, headers, style)
+    row += 1
+    if not observations:
+        row = _sec_empty(ws, row, style, ncols,
+                         _sec_label("secNoObservations", style,
+                                    "No observations were recorded."))
+    for item in observations:
+        _value_cell(ws, row, 1, item.get("id"), style, num=True, center=True)
+        _value_cell(ws, row, 2, _sec_category(item.get("category"), style),
+                    style)
+        _value_cell(ws, row, 3, item.get("title") or "", style, wrap=True)
+        _value_cell(ws, row, 4, item.get("detail") or "", style, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(headers), style,
+                  [6, 22, 40, 80])
+    return ws
+
+
+def _write_security_headers(wb, style, inspection):
+    headers = (inspection.get("headers") or {})
+    pairs = headers.get("pairs") or []
+    ws = _sec_sheet(wb, style, "secSheetHeaders", "Headers")
+    head = [_sec_label("secColHeaderName", style, "Header"),
+            _sec_label("secColHeaderValue", style, "Decoded value")]
+    row = 1
+    _write_header(ws, row, head, style)
+    row += 1
+    if not pairs:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secHeadersUnavailable", style,
+                                    "No header block could be decoded from "
+                                    "the stored EML."))
+    for pair in pairs:
+        _value_cell(ws, row, 1, pair.get("name") or "", style, ltr=True)
+        _value_cell(ws, row, 2, pair.get("value") or "", style, ltr=True,
+                    wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(head), style, [28, 120])
+    return ws
+
+
+def _write_security_authentication(wb, style, inspection):
+    auth = (inspection.get("authentication") or {})
+    results = auth.get("auth_results") or []
+    spfs = auth.get("received_spf") or []
+    dkims = auth.get("dkim_signatures") or []
+    ws = _sec_sheet(wb, style, "secSheetAuthentication", "Authentication")
+    ncols = 6
+    row = _title_block(ws, style, [
+        _sec_label("secAuthTitle", style,
+                   "Recorded authentication results"),
+        _sec_label("secAuthNote", style,
+                   "Recorded by the receiving server. MailDaan is offline "
+                   "and never re-runs or verifies these checks."),
+    ], ncols)
+
+    row = _section(ws, row, _sec_label("secAuthResults", style,
+                                       "Authentication-Results"),
+                   style, ncols)
+    head = [_sec_label("secColAuthserv", style, "Authserv ID"),
+            _sec_label("secColMethod", style, "Method"),
+            _sec_label("secColResult", style, "Result"),
+            _sec_label("secColBucket", style, "Bucket"),
+            _sec_label("secColReason", style, "Reason"),
+            _sec_label("secColProps", style, "Properties")]
+    _write_header(ws, row, head, style)
+    header_row = row
+    row += 1
+    if not results:
+        row = _sec_empty(ws, row, style, ncols,
+                         _sec_label("secNone", style, "(none)"))
+    for entry in results:
+        props = ", ".join(f"{k}={v}" for k, v in
+                          sorted((entry.get("props") or {}).items()))
+        _value_cell(ws, row, 1, entry.get("authserv_id") or "", style,
+                    ltr=True)
+        _value_cell(ws, row, 2, entry.get("method") or "", style, ltr=True)
+        _value_cell(ws, row, 3, entry.get("result") or "", style, ltr=True)
+        _value_cell(ws, row, 4, _sec_category(entry.get("bucket"), style),
+                    style)
+        _value_cell(ws, row, 5, entry.get("reason") or "", style, wrap=True)
+        _value_cell(ws, row, 6, props, style, ltr=True, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, header_row + 1), len(head), style,
+                  [22, 12, 12, 14, 40, 44], first_row=header_row)
+
+    row += 2
+    row = _section(ws, row, _sec_label("secReceivedSpf", style, "Received-SPF"),
+                   style, ncols)
+    head = [_sec_label("secColResult", style, "Result"),
+            _sec_label("secColBucket", style, "Bucket"),
+            _sec_label("secColComment", style, "Comment"),
+            _sec_label("secColProps", style, "Properties")]
+    _write_header(ws, row, head, style)
+    header_row = row
+    row += 1
+    if not spfs:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secNone", style, "(none)"))
+    for spf in spfs:
+        params = ", ".join(f"{k}={v}" for k, v in
+                           sorted((spf.get("params") or {}).items()))
+        _value_cell(ws, row, 1, spf.get("result") or "", style, ltr=True)
+        _value_cell(ws, row, 2, _sec_category(spf.get("bucket"), style),
+                    style)
+        _value_cell(ws, row, 3, spf.get("comment") or "", style, wrap=True)
+        _value_cell(ws, row, 4, params, style, ltr=True, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, header_row + 1), len(head), style,
+                  [14, 14, 60, 50], first_row=header_row)
+
+    row += 2
+    row = _section(ws, row, _sec_label("secDkimSignatures", style,
+                                       "DKIM-Signature"),
+                   style, ncols)
+    head = [_sec_label("secColSignature", style, "Signature"),
+            _sec_label("secColTag", style, "Tag"),
+            _sec_label("secColValue", style, "Declared value")]
+    _write_header(ws, row, head, style)
+    header_row = row
+    row += 1
+    if not dkims:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secNone", style, "(none)"))
+    for index, tags in enumerate(dkims, start=1):
+        for tag, value in sorted((tags or {}).items()):
+            _value_cell(ws, row, 1, index, style, num=True, center=True)
+            _value_cell(ws, row, 2, tag, style, ltr=True)
+            _value_cell(ws, row, 3, value, style, ltr=True, wrap=True)
+            row += 1
+    _finish_table(ws, max(row - 1, header_row + 1), len(head), style,
+                  [12, 10, 90], first_row=header_row)
+
+    # ARC: every header is a claim recorded by one forwarding server.
+    # The seal and signature that would bind the chain are declared tags
+    # only; they are never verified offline.
+    arc = auth.get("arc") or {}
+    arc_sets = arc.get("authentication_results") or []
+    arc_sigs = arc.get("message_signatures") or []
+    arc_seals = arc.get("seals") or []
+    if arc_sets or arc_sigs or arc_seals:
+        row += 2
+        row = _section(ws, row, _sec_label("secArcChain", style,
+                                           "ARC chain (recorded, never verified)"),
+                       style, ncols)
+        row = _sec_note_row(ws, row, style, ncols,
+                            _sec_label("secArcNote", style,
+                                       "ARC headers are written by "
+                                       "intermediate forwarding servers. "
+                                       "MailDaan shows the recorded chain "
+                                       "and never verifies its seals or "
+                                       "signatures."))
+        head = [_sec_label("secColInstance", style, "Instance"),
+                _sec_label("secColAuthserv", style, "Authserv ID"),
+                _sec_label("secColMethod", style, "Method"),
+                _sec_label("secColResult", style, "Result"),
+                _sec_label("secColBucket", style, "Bucket"),
+                _sec_label("secColReason", style, "Reason"),
+                _sec_label("secColProps", style, "Properties")]
+        _write_header(ws, row, head, style)
+        header_row = row
+        row += 1
+        if not arc_sets:
+            row = _sec_empty(ws, row, style, len(head),
+                             _sec_label("secNone", style, "(none)"))
+        for arc_set in arc_sets:
+            results_arc = arc_set.get("results") or []
+            if not results_arc:
+                _value_cell(ws, row, 1,
+                            arc_set.get("instance") or "", style,
+                            ltr=True)
+                _value_cell(ws, row, 2,
+                            arc_set.get("authserv_id") or "", style,
+                            ltr=True)
+                _value_cell(ws, row, 3, "", style)
+                _value_cell(ws, row, 4, "", style)
+                _value_cell(ws, row, 5, "", style)
+                _value_cell(ws, row, 6, "", style)
+                _value_cell(ws, row, 7, "", style)
+                row += 1
+            for entry in results_arc:
+                props = ", ".join(f"{k}={v}" for k, v in
+                                  sorted((entry.get("props") or {}).items()))
+                _value_cell(ws, row, 1, arc_set.get("instance") or "",
+                            style, ltr=True)
+                _value_cell(ws, row, 2,
+                            arc_set.get("authserv_id") or
+                            entry.get("authserv_id") or "", style, ltr=True)
+                _value_cell(ws, row, 3, entry.get("method") or "",
+                            style, ltr=True)
+                _value_cell(ws, row, 4, entry.get("result") or "",
+                            style, ltr=True)
+                _value_cell(ws, row, 5,
+                            _sec_category(entry.get("bucket"), style),
+                            style)
+                _value_cell(ws, row, 6, entry.get("reason") or "",
+                            style, wrap=True)
+                _value_cell(ws, row, 7, props, style, ltr=True, wrap=True)
+                row += 1
+        _finish_table(ws, max(row - 1, header_row + 1), len(head), style,
+                      [10, 22, 12, 12, 14, 40, 44], first_row=header_row)
+
+        for tag_key, tag_label, items in (
+                ("secArcMessageSignature", "ARC-Message-Signature",
+                 arc_sigs),
+                ("secArcSeal", "ARC-Seal", arc_seals)):
+            row += 2
+            row = _section(ws, row,
+                           _sec_label(tag_key, style, tag_label) + " " +
+                           _sec_label("secDeclaredTags", style,
+                                      "(declared tags)"),
+                           style, ncols)
+            head = [_sec_label("secColSignature", style, "Signature"),
+                    _sec_label("secColTag", style, "Tag"),
+                    _sec_label("secColValue", style, "Declared value")]
+            _write_header(ws, row, head, style)
+            header_row = row
+            row += 1
+            if not items:
+                row = _sec_empty(ws, row, style, len(head),
+                                 _sec_label("secNone", style, "(none)"))
+            for index, tags in enumerate(items, start=1):
+                for tag, value in sorted((tags or {}).items()):
+                    _value_cell(ws, row, 1, index, style, num=True,
+                                center=True)
+                    _value_cell(ws, row, 2, tag, style, ltr=True)
+                    _value_cell(ws, row, 3, value, style, ltr=True,
+                                wrap=True)
+                    row += 1
+            _finish_table(ws, max(row - 1, header_row + 1), len(head),
+                          style, [12, 10, 90], first_row=header_row)
+    return ws
+
+
+def _sec_gap_text(seconds):
+    """Short readable form of one hop interval ('3 s', '2 min 14 s',
+    '1 h 5 min'), '—' for anything that is not a finite number."""
+    try:
+        value = round(float(seconds))
+    except (TypeError, ValueError):
+        return "—"
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    if value < 60:
+        return f"{sign}{value} s"
+    if value < 3600:
+        return f"{sign}{value // 60} min {value % 60} s"
+    return f"{sign}{value // 3600} h {(value % 3600) // 60} min"
+
+
+def _write_security_transport(wb, style, inspection):
+    transport = inspection.get("transport") or {}
+    hops = transport.get("hops") or []
+    ws = _sec_sheet(wb, style, "secSheetTransport", "Transport Path")
+    head = [_sec_label("secColHop", style, "Hop"),
+            _sec_label("secColFrom", style, "From"),
+            _sec_label("secColBy", style, "By"),
+            _sec_label("secColWith", style, "With"),
+            _sec_label("secColFor", style, "For"),
+            _sec_label("secColId", style, "Id"),
+            _sec_label("secColDate", style, "Date"),
+            _sec_label("secColDateUtc", style, "Date (UTC)"),
+            _sec_label("secColInterval", style,
+                       "Interval since newer hop"),
+            _sec_label("secColComments", style, "Comments")]
+    ncols = len(head)
+    row = _title_block(ws, style, [
+        _sec_label("secTransportTitle", style, "Transport path"),
+        _sec_label("secTransportNote", style,
+                   "Received headers are listed most-recent-first; read the "
+                   "chain upwards to trace the message back. Only hops that "
+                   "carry an explicit UTC offset are dated; a negative "
+                   "interval means the two servers' clocks disagreed, which "
+                   "is a recorded fact and never proof of tampering."),
+    ], ncols)
+    _write_header(ws, row, head, style)
+    header_row = row
+    row += 1
+    if not hops:
+        row = _sec_empty(ws, row, style, ncols,
+                         _sec_label("secNoHops", style,
+                                    "No Received headers were recorded."))
+    for index, hop in enumerate(hops, start=1):
+        _value_cell(ws, row, 1, index, style, num=True, center=True)
+        _value_cell(ws, row, 2, hop.get("from") or "", style, ltr=True)
+        _value_cell(ws, row, 3, hop.get("by") or "", style, ltr=True)
+        _value_cell(ws, row, 4, hop.get("with") or "", style, ltr=True)
+        _value_cell(ws, row, 5, hop.get("for") or "", style, ltr=True)
+        _value_cell(ws, row, 6, hop.get("id") or "", style, ltr=True)
+        _value_cell(ws, row, 7, hop.get("date") or "", style, ltr=True)
+        _value_cell(ws, row, 8, hop.get("date_utc") or "", style, ltr=True)
+        _value_cell(ws, row, 9, _sec_gap_text(hop.get("gap_seconds")),
+                    style, ltr=True)
+        _value_cell(ws, row, 10, "; ".join(hop.get("comments") or []),
+                    style, ltr=True, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, header_row + 1), len(head), style,
+                  [6, 20, 20, 12, 22, 12, 24, 20, 18, 40],
+                  first_row=header_row)
+    if hops:
+        row += 1
+        dated = sum(1 for h in hops if h.get("epoch") is not None)
+        note = _sec_label("secTransportDated", style,
+                          "Dated hops") + f": {dated} / {len(hops)}"
+        span_text = transport.get("span_text") or ""
+        if span_text and span_text != "—":
+            note += "  ·  " + _sec_label("secTransportSpan", style,
+                                         "Newest to oldest hop") + \
+                f": {span_text}"
+        row = _sec_note_row(ws, row, style, ncols, note)
+    return ws
+
+
+def _write_security_sender(wb, style, inspection):
+    rows = (inspection.get("sender") or {}).get("rows") or []
+    ws = _sec_sheet(wb, style, "secSheetSender", "Sender Analysis")
+    head = [_sec_label("secColHeader", style, "Header"),
+            _sec_label("secColRecordedValue", style, "Recorded value"),
+            _sec_label("secColDisplayName", style, "Display name"),
+            _sec_label("secColAddress", style, "Address"),
+            _sec_label("secColDomain", style, "Domain")]
+    row = 1
+    _write_header(ws, row, head, style)
+    row += 1
+    if not rows:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secNone", style, "(none)"))
+    for item in rows:
+        _value_cell(ws, row, 1, item.get("header") or "", style, ltr=True)
+        _value_cell(ws, row, 2, item.get("value") or "", style, ltr=True,
+                    wrap=True)
+        _value_cell(ws, row, 3, item.get("name") or "", style, wrap=True)
+        _value_cell(ws, row, 4, item.get("address") or "", style, ltr=True)
+        _value_cell(ws, row, 5, item.get("domain") or "", style, ltr=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(head), style,
+                  [14, 44, 28, 30, 24])
+    return ws
+
+
+def _write_security_links(wb, style, inspection):
+    links = inspection.get("links") or {}
+    anchors = links.get("anchors") or []
+    plain_urls = links.get("plain_urls") or []
+    ws = _sec_sheet(wb, style, "secSheetLinks", "Links and Domains")
+    ncols = 3
+    row = _title_block(ws, style, [
+        _sec_label("secLinksTitle", style,
+                   "Links extracted from the message bodies"),
+        _sec_label("secLinksNote", style,
+                   "Extracted offline. Destinations are written as plain "
+                   "text and were never followed."),
+    ], ncols)
+    head = [_sec_label("secColVisibleText", style, "Visible text"),
+            _sec_label("secColDestination", style, "Destination"),
+            _sec_label("secColNotes", style, "Notes")]
+    _write_header(ws, row, head, style)
+    row += 1
+    if not anchors:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secNoAnchors", style,
+                                    "No link elements were found in the "
+                                    "HTML body."))
+    for anchor in anchors:
+        notes = ", ".join(_sec_note(n, style)
+                          for n in anchor.get("notes") or [])
+        _value_cell(ws, row, 1, anchor.get("text") or "", style, wrap=True)
+        _value_cell(ws, row, 2, anchor.get("href") or "", style, ltr=True,
+                    wrap=True)
+        _value_cell(ws, row, 3, notes, style, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(head), style, [40, 60, 34])
+
+    row += 2
+    row = _section(ws, row, _sec_label("secPlainUrls", style,
+                                       "Bare URLs in the plain-text body"),
+                   style, ncols)
+    if not plain_urls:
+        row = _sec_empty(ws, row, style, ncols,
+                         _sec_label("secNone", style, "(none)"))
+    for url in plain_urls:
+        _value_cell(ws, row, 1, url, style, ltr=True)
+        ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                       end_column=ncols)
+        row += 1
+    return ws
+
+
+def _write_security_attachments(wb, style, inspection):
+    attachments = inspection.get("attachments") or []
+    ws = _sec_sheet(wb, style, "secSheetAttachments", "Attachments")
+    head = [_sec_label("secColFilename", style, "Filename"),
+            _sec_label("secColMimeType", style, "MIME type"),
+            _sec_label("secColSize", style, "Size"),
+            _sec_label("secColStatus", style, "Status"),
+            _sec_label("secColObservedHash", style, "Observed SHA-256"),
+            _sec_label("secColNotes", style, "Notes")]
+    row = 1
+    _write_header(ws, row, head, style)
+    row += 1
+    if not attachments:
+        row = _sec_empty(ws, row, style, len(head),
+                         _sec_label("secNoAttachments", style,
+                                    "The message carries no attachments."))
+    for att in attachments:
+        notes = ", ".join(_sec_note(n, style) for n in att.get("notes") or [])
+        _value_cell(ws, row, 1, att.get("filename") or "", style, ltr=True)
+        _value_cell(ws, row, 2, att.get("mime_type") or "", style, ltr=True)
+        _value_cell(ws, row, 3, att.get("size"), style, num=True)
+        _value_cell(ws, row, 4, att.get("status") or "", style, ltr=True)
+        _value_cell(ws, row, 5, att.get("sha256") or "", style, ltr=True)
+        _value_cell(ws, row, 6, notes, style, wrap=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(head), style,
+                  [30, 30, 12, 14, 40, 30])
+    return ws
+
+
+def _write_security_integrity(wb, style, inspection):
+    integrity = inspection.get("integrity") or {}
+    ws = _sec_sheet(wb, style, "secSheetIntegrity", "Integrity")
+    ncols = 2
+    row = _title_block(ws, style, [
+        _sec_label("secIntegrityTitle", style,
+                   "Stored EML integrity"),
+        _sec_label("secIntegrityNote", style,
+                   "Local SHA-256 comparison MailDaan performed itself: the "
+                   "stored file against the reference hash recorded when "
+                   "the message was archived."),
+    ], ncols)
+    labels = [
+        (_sec_label("secEmlPath", style, "Archive path"), integrity.get("relpath") or ""),
+        (_sec_label("secSize", style, "Size (bytes)"), integrity.get("size")),
+        (_sec_label("secObservedHash", style, "Observed SHA-256"),
+         integrity.get("sha256") or ""),
+        (_sec_label("secReferenceHash", style, "Reference hash"),
+         integrity.get("reference_hash") or ""),
+        (_sec_label("secComparison", style, "Comparison"),
+         _sec_category("hash_verified", style)
+         if integrity.get("comparison") == "match"
+         else (integrity.get("comparison") or
+               _sec_category("unavailable", style))),
+        (_sec_label("secStatus", style, "Status"),
+         integrity.get("status") or ""),
+    ]
+    for label, value in labels:
+        row = _kv_row(ws, row, label, value, style,
+                      value_is_number=isinstance(value, int))
+    if integrity.get("error"):
+        row = _kv_row(ws, row, _sec_label("secPathError", style,
+                                          "Path resolution"),
+                      integrity.get("error"), style)
+    if not inspection.get("complete"):
+        row += 1
+        row = _sec_empty(ws, row, style, ncols,
+                         _sec_label("secIncompleteMessage", style,
+                                    "The message was archived without all "
+                                    "of its attachments."))
+    return ws
+
+
+def build_message_security_report(inspection: dict, path: str, lang: str) -> dict:
+    """Create the bilingual Message Security Inspection workbook at `path`.
+
+    One sheet per inspector tab, built from the inspection result held
+    server-side. Every value is written as inert text - formulas are
+    neutralized by the shared cell sanitizer and no cell is ever a
+    hyperlink - so email-derived strings cannot act in Excel. The export
+    adds nothing the inspector did not observe.
+    """
+    inspection = inspection or {}
+    style = Style(lang)
+    wb = Workbook()
+    wb.remove(wb.active)
+    _write_security_overview(wb, style, inspection)
+    _write_security_headers(wb, style, inspection)
+    _write_security_authentication(wb, style, inspection)
+    _write_security_transport(wb, style, inspection)
+    _write_security_sender(wb, style, inspection)
+    _write_security_links(wb, style, inspection)
+    _write_security_attachments(wb, style, inspection)
+    _write_security_integrity(wb, style, inspection)
+    wb.save(path)
+    return {
+        "path": path,
+        "observations": len(inspection.get("observations") or []),
+        "sheets": [ws.title for ws in wb.worksheets],
+    }

@@ -474,6 +474,35 @@
             </div>
           </section>
 
+          <!-- Email Security Inspector workspace, reached from the message
+               detail toolbar; no archive-wide scanning, no sidebar entry. -->
+          <section id="screenMessageSecurity" class="security-view hidden">
+            <div class="security-wrap">
+              <div class="card security-toolbar">
+                <div class="security-toolbar-row">
+                  <button class="btn" id="btnSecurityBack">
+                    <svg class="ic"><use href="#i-back"/></svg>
+                    <span data-i18n="security.backToMessage">Back to message</span>
+                  </button>
+                  <h2 class="card-title security-title" id="securitySubject"></h2>
+                </div>
+                <p class="security-disclaimer" data-i18n="security.disclaimer">
+                  Everything below is an observation with its evidence
+                  category — not a verdict. MailDaan works completely offline:
+                  it performs no network check, so it can never label a
+                  message safe or unsafe.
+                </p>
+              </div>
+
+              <div id="securityStatus" class="security-status"></div>
+
+              <div id="securityContent" class="security-content hidden">
+                <div class="security-tabs" id="securityTabs" role="tablist"></div>
+                <div class="security-panes" id="securityPanes"></div>
+              </div>
+            </div>
+          </section>
+
           <!-- Synchronization workspace -->
           <section id="screenSync" class="sync-view hidden">
             <div class="sync-side">
