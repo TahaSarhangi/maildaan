@@ -1633,3 +1633,480 @@ def build_analytics_report(payload, lang, account, path) -> dict:
         "drafts": kpis.get("drafts") or 0,
         "sheets": [ws.title for ws in wb.worksheets],
     }
+
+
+# ------------------------------------------------------------------ health
+
+
+def _health_pascal(value) -> str:
+    """'invalid_path' -> 'InvalidPath': suffix of the cat*/status* keys."""
+    return "".join(part[:1].upper() + part[1:] for part in
+                   str(value or "").replace("-", "_").split("_") if part)
+
+
+def _health_explanation(row, style):
+    """Localized explanation of one finding from its explanation key."""
+    key = row.get("explanation_key") or ""
+    text = ""
+    if key:
+        # UI keys are "health.expX"; the workbook section keeps the same
+        # explanations under flat "healthExcelExpX" keys.
+        stem = key[len("health."):] if key.startswith("health.") else key
+        excel_key = "healthExcel" + stem[:1].upper() + stem[1:]
+        text = style.tr(excel_key, "")
+    if not text:
+        # Fall back to the plain status so a cell is never empty without
+        # reason; the detail line carries anything dynamic.
+        text = row.get("status") or ""
+    detail = row.get("detail") or ""
+    if detail:
+        text += f" — {detail}" if text else detail
+    return text
+
+
+def _health_scan_label(summary, style):
+    """One localized sentence describing the scan type and outcome."""
+    t = style.t
+    kind = (summary or {}).get("kind")
+    kind_label = (t.get("fullCheck", "Full integrity check")
+                  if kind == "full" else t.get("quickCheck", "Quick check"))
+    status = {
+        "completed": "statusCompleted", "partial": "statusPartial",
+        "cancelled": "statusCancelled", "error": "statusError",
+    }.get((summary or {}).get("status"), "statusUnknown")
+    return f"{kind_label} — {t.get(status, status)}"
+
+
+def _write_health_summary(wb, style, payload):
+    """Summary sheet: overview, scan metadata, database verification and
+    the explicit limitations of the report."""
+    t = style.t
+    h = payload["health"]
+    overview = payload["overview"]
+    summary = h.get("summary") or {}
+    ws = wb.create_sheet(t.get("sheetSummary", "Summary"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 6
+    row = _title_block(ws, style, [
+        t.get("healthTitle", "MailDaan Archive Health Report"),
+        t.get("subtitle", "Offline email archive analysis"),
+        f"{t.get('account', 'Account')}: {payload['account_label']}",
+        f"{t.get('generatedAt', 'Generated')}: {payload['generated']}",
+        _health_scan_label(summary, style)
+        + (f"  ·  {t.get('scanStarted', 'Scan started')}: "
+           f"{summary.get('started_at', '')}" if summary else ""),
+    ], ncols)
+
+    db_size, db_unit, db_fmt = human_size(payload.get("database_bytes") or 0)
+    eml_size, eml_unit, eml_fmt = human_size(overview.get("eml_bytes") or 0)
+    att_size, att_unit, att_fmt = human_size(
+        overview.get("attachment_bytes") or 0)
+    meta_size, meta_unit, meta_fmt = human_size(
+        overview.get("attachment_metadata_bytes") or 0)
+    metrics = [
+        (t.get("healthTotalMessages", "Total archived messages"),
+         overview.get("messages"), True),
+        (t.get("completeMessages", "Complete messages"),
+         overview.get("messages_complete"), True),
+        (t.get("incompleteMessages", "Incomplete messages"),
+         overview.get("messages_incomplete"), True),
+        (t.get("folders", "Folders"), overview.get("folders"), True),
+        (t.get("attachmentRecords", "Attachment records"),
+         overview.get("attachment_records"), True),
+        (t.get("attachmentsAvailable", "Locally available attachments"),
+         overview.get("attachment_records_available"), True),
+        (t.get("attachmentsNotDownloaded",
+                "Attachments intentionally not downloaded"),
+         overview.get("attachment_records_not_downloaded"), True),
+        (t.get("uniqueEmlFiles", "Unique EML files on disk"),
+         overview.get("unique_eml_files"), True),
+        (t.get("uniqueAttachmentFiles", "Unique attachment files on disk"),
+         overview.get("unique_attachment_files"), True),
+        (t.get("databaseSize", "Database file size"),
+         db_size, True, db_fmt),
+        (t.get("emlStorage", "EML storage usage"), eml_size, True, eml_fmt),
+        (t.get("attachmentStorage", "Attachment storage usage"),
+         att_size, True, att_fmt),
+        (t.get("healthAttachmentMetadataVolume",
+                "Attachment metadata volume (logical)"),
+         meta_size, True, meta_fmt),
+        (t.get("lastSuccessfulSync", "Last successful synchronization"),
+         overview.get("last_successful_sync") or "—", False),
+        (t.get("lastHealthScan", "Last completed health scan"),
+         overview.get("last_health_scan") or "—", False),
+    ]
+    row = _section(ws, row, t.get("metricsTitle", "Archive overview"),
+                   style, ncols)
+    for item in metrics:
+        row = _kv_row(ws, row, item[0], item[1], style,
+                      value_is_number=item[2],
+                      num_fmt=(item[3] if len(item) > 3 else "#,##0"))
+
+    if summary:
+        row += 1
+        row = _section(ws, row, t.get("scanCoverageTitle",
+                                      "Scan type, time and coverage"),
+                       style, ncols)
+        coverage = [
+            (t.get("scanType", "Scan type"),
+             t.get("fullCheck", "Full integrity check")
+             if summary.get("kind") == "full" else
+             t.get("quickCheck", "Quick check"), False),
+            (t.get("scanStarted", "Scan started"), summary.get("started_at"),
+             False),
+            (t.get("scanFinished", "Scan finished"),
+             summary.get("finished_at"), False),
+            (t.get("scanStatus", "Scan completion status"),
+             t.get({
+                 "completed": "statusCompleted",
+                 "partial": "statusPartial",
+                 "cancelled": "statusCancelled",
+                 "error": "statusError"}.get(summary.get("status"),
+                                             "statusUnknown"),
+                 summary.get("status") or ""), False),
+            (t.get("messagesChecked", "Messages checked"),
+             summary.get("messages_total"), True),
+            (t.get("emlFilesHashed", "EML files hashed"),
+             summary.get("unique_eml_files_hashed"), True),
+            (t.get("attachmentFilesHashed", "Attachment files hashed"),
+             summary.get("attachment_files_observed"), True),
+        ]
+        for label, value, is_number in coverage:
+            row = _kv_row(ws, row, label, value, style,
+                          value_is_number=is_number)
+
+        row += 1
+        row = _section(ws, row, t.get("dbVerificationTitle",
+                                      "Database verification"), style, ncols)
+        if summary.get("kind") == "full":
+            integrity = (summary.get("database_integrity_check")
+                         or "not_run")
+        else:
+            integrity = "not_run"
+        db = [
+            (t.get("dbQuickCheck", "SQLite quick check"),
+             summary.get("database_quick_check") or "—"),
+            (t.get("dbIntegrityCheck", "SQLite integrity check"), integrity),
+            (t.get("dbForeignKeyCheck", "Foreign-key consistency"),
+             summary.get("database_foreign_key_check") or "—"),
+        ]
+        for label, value in db:
+            row = _kv_row(ws, row, label, str(value).replace("\n", "; ")
+                          [:300], style)
+
+    row += 1
+    row = _section(ws, row, t.get("limitationsTitle",
+                                  "Limitations and unverified items"),
+                   style, ncols)
+    notes = [
+        t.get("healthNoteReadonly",
+              "Archive Health is read-only: no archived file was modified, "
+              "repaired, moved or re-downloaded by any check."),
+        t.get("healthNoteNoReference",
+              "Attachment hashes computed by a full check are observations "
+              "of the current file contents. No trusted attachment hash "
+              "exists in the archive, so they must not be read as verified "
+              "historical integrity."),
+        t.get("healthNotePartial",
+              "A partial message is stored without its attachment payloads: "
+              "its EML file verifies only the stored representation, never "
+              "the original server-side message."),
+        t.get("healthNoteUnreferenced",
+              "Unreferenced files are files inside the managed archive "
+              "directories that no database record points to. They are "
+              "reported as unreferenced only — not as corrupt, malicious "
+              "or safe to delete."),
+    ]
+    if not summary:
+        notes.insert(0, t.get("healthNoteNoScan",
+                              "No health scan had been performed for this "
+                              "account; only archive statistics are shown."))
+    if summary and summary.get("status") != "completed":
+        notes.insert(0, t.get("healthNoteIncompleteScan",
+                              "This scan did not run to completion; results "
+                              "cover only the stages that finished."))
+    for note in notes:
+        if not note:
+            continue
+        ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                       end_column=ncols)
+        cell = ws.cell(row=row, column=1, value="• " + note)
+        cell.font = style.base
+        cell.alignment = Alignment(horizontal=style.text_align,
+                                   vertical="top", wrap_text=True)
+        ws.row_dimensions[row].height = 26
+        row += 1
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_health_files(wb, style, payload):
+    """File availability and integrity results.
+
+    One row per file-related finding plus the observed attachment hashes
+    (no expected hash exists for them — status 'observed').
+    """
+    t = style.t
+    h = payload["health"]
+    findings = [f for f in h.get("findings") or []
+                if f.get("category") in ("eml", "attachment", "unreferenced")]
+    observations = h.get("observations") or []
+    ws = wb.create_sheet(t.get("sheetHealthFiles", "Files"))
+    headers = [
+        t.get("category", "Category"), t.get("status", "Status"),
+        t.get("affectedItem", "Affected file"),
+        t.get("typeCol", "Type"),
+        t.get("explanation", "Explanation"),
+        t.get("verifiedAt", "Verified at"),
+        t.get("expectedHash", "Expected hash"),
+        t.get("observedHash", "Observed hash"),
+    ]
+    widths = [16, 16, 46, 14, 56, 19, 20, 20]
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    for finding in findings:
+        _value_cell(ws, row, 1, t.get(
+            "cat" + _health_pascal(finding.get("category")),
+            finding.get("category")), style, ltr=not style.fa)
+        _value_cell(ws, row, 2, t.get(
+            "status" + _health_pascal(finding.get("status")),
+            finding.get("status")), style, ltr=not style.fa)
+        _value_cell(ws, row, 3, finding.get("path") or "", style,
+                    ltr=True)
+        _value_cell(ws, row, 4, finding.get("category") or "", style,
+                    center=True)
+        _value_cell(ws, row, 5, _health_explanation(finding, style), style,
+                    wrap=True)
+        _value_cell(ws, row, 6, finding.get("verified_at") or "", style,
+                    center=True)
+        _value_cell(ws, row, 7, finding.get("expected_hash") or "", style,
+                    ltr=True)
+        _value_cell(ws, row, 8, finding.get("observed_hash") or "", style,
+                    ltr=True)
+        row += 1
+    for relpath, digest in observations:
+        _value_cell(ws, row, 1, t.get("catAttachment", "Attachment"),
+                    style, ltr=not style.fa)
+        _value_cell(ws, row, 2, t.get("statusObserved", "Observed"),
+                    style, ltr=not style.fa)
+        _value_cell(ws, row, 3, relpath, style, ltr=True)
+        _value_cell(ws, row, 4, "attachment", style, center=True)
+        _value_cell(ws, row, 5, t.get("healthExcelExpAttachmentObserved",
+                                      "Current hash computed during the "
+                                      "scan. No trusted reference hash "
+                                      "exists, so this is an observation, "
+                                      "not a verified integrity result."),
+                    style, wrap=True)
+        _value_cell(ws, row, 6, h.get("summary", {}).get("finished_at")
+                    or "", style, center=True)
+        _value_cell(ws, row, 7, "", style)
+        _value_cell(ws, row, 8, digest, style, ltr=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths)
+    return ws
+
+
+def _write_health_sync(wb, style, payload):
+    """Synchronization health: recent runs, unresolved failures and
+    folder error states."""
+    t = style.t
+    overview = payload["overview"]
+    runs = payload["sync_runs"]
+    failures = [f for f in payload["health"].get("findings") or []
+                if f.get("category") == "sync"]
+    ws = wb.create_sheet(t.get("sheetHealthSync", "Synchronization"))
+    ncols = 8
+    last_status = t.get("status" + (overview.get("last_sync_status")
+                                    or "Unknown").title(),
+                        overview.get("last_sync_status") or "—")
+    row = _title_block(ws, style, [
+        t.get("syncHealthTitle", "Synchronization health"),
+        f"{t.get('lastSync', 'Last run')}: "
+        f"{overview.get('last_sync_at') or '—'} ({last_status})",
+    ], ncols)
+
+    row = _section(ws, row, t.get("syncTotalsTitle",
+                                  "Synchronization totals"), style, ncols)
+    totals = [
+        (t.get("syncRuns", "Completed runs in history"),
+         overview.get("sync_runs"), True),
+        (t.get("syncRunsSuccessful", "Successful runs"),
+         overview.get("sync_runs_successful"), True),
+        (t.get("syncRunsFailed", "Failed runs"),
+         overview.get("sync_runs_failed"), True),
+        (t.get("unresolvedFailures", "Unresolved message-fetch failures"),
+         overview.get("sync_unresolved_failures"), True),
+        (t.get("foldersWithError", "Folders in error state"),
+         overview.get("folders_with_error"), True),
+        (t.get("incompleteMessages", "Incomplete messages"),
+         overview.get("messages_incomplete"), True),
+    ]
+    for label, value, is_number in totals:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number)
+    row += 1
+    row = _kv_row(ws, row, t.get("syncHistoryNote",
+                                 "Historical failures of past runs are shown "
+                                 "as run errors above; the table below lists "
+                                 "only failures that are still unresolved. "
+                                 "Messages you deleted locally are never "
+                                 "counted as sync failures."),
+                  "", style)
+
+    row += 1
+    row = _section(ws, row, t.get("syncHistoryTitle",
+                                  "Recent synchronization runs"), style, ncols)
+    headers = [t.get("startedAt", "Started"), t.get("finishedAt", "Finished"),
+               t.get("status", "Status"), t.get("newMessages", "New"),
+               t.get("deduped", "Duplicates"),
+               t.get("errors", "Errors"),
+               t.get("elapsed", "Seconds")]
+    _write_header(ws, row, headers, style)
+    row += 1
+    for run in runs:
+        _value_cell(ws, row, 1, run.get("started_at") or "", style,
+                    center=True)
+        _value_cell(ws, row, 2, run.get("finished_at") or "", style,
+                    center=True)
+        _value_cell(ws, row, 3, t.get(
+            "status" + (run.get("status") or "").title(),
+            run.get("status")), style, center=True)
+        _value_cell(ws, row, 4, run.get("new_messages") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 5, run.get("deduped") or 0, style, num=True,
+                    center=True)
+        _value_cell(ws, row, 6, run.get("errors") or 0, style, num=True,
+                    center=True)
+        _value_cell(ws, row, 7, round(run.get("elapsed_seconds") or 0, 1),
+                    style, num=True, center=True)
+        row += 1
+
+    row += 1
+    row = _section(ws, row, t.get("unresolvedFailuresTitle",
+                                  "Unresolved failures"), style, ncols)
+    headers = [t.get("folder", "Folder"), t.get("uid", "UID"),
+               t.get("reason", "Reason"), t.get("attempts", "Attempts"),
+               t.get("lastAttempt", "Last attempt")]
+    _write_header(ws, row, headers, style)
+    row += 1
+    if not failures:
+        _value_cell(ws, row, 1, t.get("noUnresolvedFailures",
+                                      "No unresolved synchronization "
+                                      "failures."), style)
+        row += 1
+    for finding in failures:
+        _value_cell(ws, row, 1, finding.get("folder") or "", style)
+        _value_cell(ws, row, 2, finding.get("uid") or "", style,
+                    num=True, center=True)
+        _value_cell(ws, row, 3, _health_explanation(finding, style),
+                    style, wrap=True)
+        _value_cell(ws, row, 4, finding.get("attempts") or "", style,
+                    num=True, center=True)
+        _value_cell(ws, row, 5, finding.get("last_attempt") or "", style,
+                    center=True)
+        row += 1
+    _set_widths(ws, [19, 19, 15, 12, 12, 10, 11, 30])
+    ws.freeze_panes = "A2"
+    ws.sheet_view.rightToLeft = style.rtl
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_health_findings(wb, style, payload):
+    """Detailed findings: one row per finding with its hashes."""
+    t = style.t
+    findings = payload["health"].get("findings") or []
+    ws = wb.create_sheet(t.get("sheetHealthFindings", "Findings"))
+    headers = [t.get("category", "Category"),
+               t.get("status", "Status"),
+               t.get("affectedItem", "Affected message or file"),
+               t.get("folder", "Folder"),
+               t.get("explanation", "Explanation"),
+               t.get("verifiedAt", "Verified at"),
+               t.get("expectedHash", "Expected hash"),
+               t.get("observedHash", "Observed hash")]
+    widths = [16, 16, 40, 22, 60, 19, 20, 20]
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    for finding in findings:
+        _value_cell(ws, row, 1, t.get(
+            "cat" + _health_pascal(finding.get("category")),
+            finding.get("category")), style, ltr=not style.fa)
+        _value_cell(ws, row, 2, t.get(
+            "status" + _health_pascal(finding.get("status")),
+            finding.get("status")), style, ltr=not style.fa)
+        affected = finding.get("path") or finding.get("subject") or ""
+        if finding.get("message_id"):
+            affected = f"[#{finding['message_id']}] {affected}"
+        _value_cell(ws, row, 3, affected, style, ltr=True, wrap=True)
+        _value_cell(ws, row, 4, finding.get("folder") or "", style)
+        _value_cell(ws, row, 5, _health_explanation(finding, style), style,
+                    wrap=True)
+        _value_cell(ws, row, 6, finding.get("verified_at") or "", style,
+                    center=True)
+        _value_cell(ws, row, 7, finding.get("expected_hash") or "", style,
+                    ltr=True)
+        _value_cell(ws, row, 8, finding.get("observed_hash") or "", style,
+                    ltr=True)
+        row += 1
+    _finish_table(ws, max(row - 1, 1), len(headers), style, widths)
+    return ws
+
+
+def build_health_report(payload: dict, lang: str, account, path: str) -> dict:
+    """Create the bilingual Archive Health Excel workbook at `path`.
+
+    Reuses the report builder's worksheet helpers, style system and
+    calendar conventions. The payload is the archive overview plus the
+    last health scan result; nothing is recomputed, so the workbook can
+    never disagree with the workspace. No message body or full EML
+    content is ever written to the workbook.
+    """
+    payload = payload or {}
+    style = Style(lang)
+    t = style.t
+    wb = Workbook()
+    wb.remove(wb.active)
+    ctx = {
+        "health": payload.get("health") or {},
+        "overview": payload.get("overview") or {},
+        "account_label": (account or {}).get("display_name")
+        or (account or {}).get("email") or "",
+        "generated": (jalali_text(dt.datetime.now().strftime(
+            "%Y-%m-%d %H:%M:%S")) if style.fa
+            else dt.datetime.now().strftime("%Y-%m-%d %H:%M")),
+        "sync_runs": payload.get("sync_runs") or [],
+        "database_bytes": payload.get("database_bytes") or 0,
+    }
+    _write_health_summary(wb, style, ctx)
+    _write_health_files(wb, style, ctx)
+    _write_health_sync(wb, style, ctx)
+    _write_health_findings(wb, style, ctx)
+
+    summary = ctx["health"].get("summary") or {}
+    if not (ctx["health"].get("findings") or
+            ctx["health"].get("observations")):
+        ws = wb.create_sheet(t.get("noData", "No data")[:31])
+        ws.sheet_view.rightToLeft = style.rtl
+        cell = ws.cell(row=1, column=1, value=t.get("healthNoFindings",
+                                                    "No findings"))
+        cell.font = style.title
+        cell.alignment = Alignment(horizontal=style.text_align)
+
+    wb.save(path)
+    return {
+        "path": path,
+        "kind": summary.get("kind") or "",
+        "status": summary.get("status") or "",
+        "findings": len(ctx["health"].get("findings") or []),
+        "observations": len(ctx["health"].get("observations") or []),
+        "sheets": [ws.title for ws in wb.worksheets],
+    }

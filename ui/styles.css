@@ -1050,6 +1050,71 @@ mark { background: var(--primary-soft); color: var(--primary);
 .attach-opt-label { font-size: 13px; font-weight: 600; color: var(--text); }
 .attach-opt-desc { font-size: 11.5px; color: var(--muted); }
 
+/* ------------------------------------------------- archive health workspace */
+
+/* Read-only diagnostics: the layout mirrors the analytics workspace
+   (toolbar + KPI grid + detail cards + findings table) so the two
+   diagnostic surfaces feel like one family. */
+.health-view { padding: 18px 22px 40px; }
+.health-wrap { max-width: 1180px; margin: 0 auto; display: flex;
+  flex-direction: column; gap: 16px; }
+.health-toolbar { padding: 14px 16px; }
+.health-toolbar-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.health-toolbar-row .btn .ic { width: 15px; height: 15px; }
+.health-scan-meta { display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+  margin-top: 12px; font-size: 12.5px; color: var(--muted); }
+.health-scan-meta span { display: inline-flex; align-items: center; gap: 5px; }
+.health-scan-meta b { color: var(--text); font-weight: 600; }
+.health-scan-meta .an-note .ic { width: 13px; height: 13px; }
+
+.health-progress { padding: 16px 18px; }
+.health-progress .progress-head .plabel { font-size: 13px; }
+
+.health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px; }
+.health-card { padding: 16px 18px; }
+.health-card .an-compare-table-wrap { overflow-x: auto; }
+.health-card td.num { text-align: end; font-variant-numeric: tabular-nums; }
+
+.health-findings-card { padding: 16px 18px; }
+.health-findings-head { display: flex; flex-wrap: wrap; gap: 12px;
+  align-items: center; justify-content: space-between; }
+.health-findings-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.health-findings-filters .select { min-width: 150px; }
+
+.health-table-wrap { overflow-x: auto; margin-top: 12px; }
+.health-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.health-table th { text-align: start; font-size: 11px; text-transform: uppercase;
+  letter-spacing: .4px; color: var(--muted); padding: 8px 10px;
+  border-bottom: 1.5px solid var(--border-strong); white-space: nowrap; }
+.health-table td { padding: 8px 10px; border-bottom: 1px solid var(--border);
+  vertical-align: top; }
+.health-table tbody tr:hover { background: var(--surface-2); }
+.health-table .health-affected { max-width: 280px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.health-table .health-expl { max-width: 340px; font-size: 12px;
+  color: var(--muted); }
+.health-hash { font-family: "Cascadia Mono", Consolas, monospace; font-size: 10.5px;
+  unicode-bidi: plaintext; }
+.health-actions .btn { padding: 2px 9px; min-height: 24px; font-size: 11.5px; }
+/* Status pills reused from the sync report get severity colors the report
+   never needed: warn (attention) and info (neutral observation). */
+.status-pill.warn { background: var(--warning-soft); color: var(--warning); }
+.status-pill.info { background: var(--surface-3); color: var(--muted); }
+.status-pill.muted { background: var(--surface-3); color: var(--muted); }
+.danger-text { color: var(--danger); font-weight: 600; }
+
+.health-pager { display: flex; justify-content: space-between; align-items: center;
+  gap: 12px; margin-top: 12px; font-size: 12.5px; color: var(--muted);
+  flex-wrap: wrap; }
+.health-pager-btns { display: flex; gap: 8px; }
+.health-pager .btn.small { padding: 3px 12px; min-height: 26px; font-size: 12px; }
+
+@media (max-width: 760px) {
+  .health-grid { grid-template-columns: 1fr; }
+  .health-table .health-expl { max-width: 200px; }
+}
+
 ::-webkit-scrollbar { width: 9px; height: 9px; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }

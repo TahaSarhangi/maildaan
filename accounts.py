@@ -294,8 +294,12 @@ def update_account(account_id: str, **fields) -> object:
     accounts = load_registry()
     for account in accounts:
         if account["id"] == account_id:
+            # last_health_scan is the Archive Health counterpart of
+            # last_sync_at: the timestamp of the last scan that ran to
+            # completion. Read-only diagnostics do not touch anything else.
             for key in ("display_name", "email", "imap_host", "imap_port",
-                        "last_sync_at", "last_sync_status"):
+                        "last_sync_at", "last_sync_status",
+                        "last_health_scan"):
                 if key in fields and fields[key] is not None:
                     if key == "imap_port":
                         try:

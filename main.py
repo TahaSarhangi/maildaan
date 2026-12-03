@@ -26,6 +26,7 @@ import config
 import dialogs
 import email_export
 import export
+import health
 import imap_sync
 import imaptls
 import search
@@ -100,6 +101,14 @@ class AppApi:
         self.cancel_event = None
         self.sync_thread = None
         self.sync_account_id = None
+        # Archive Health diagnostics: one background scan at a time,
+        # strictly read-only, and its last result (per account, in memory
+        # only — a scan result is re-derivable and never persisted).
+        self.health_state = None
+        self.health_cancel = None
+        self.health_thread = None
+        self.health_account_id = None
+        self.last_health = None
         self.last_report = None
         self.bootstrapped = False  # set by getInitialState (frontend live)
         self._password = ""  # in-memory only, cleared when sync ends
@@ -291,6 +300,10 @@ class AppApi:
             return {"error_key": "accounts.notFound"}
         if self.sync_running() and self.sync_account_id == account_id:
             return {"error_key": "accounts.removeWhileSyncing"}
+        if self.health_scan_running() and \
+                self.health_account_id == account_id:
+            self._abort_health("account removal")
+            self.last_health = None
         bytes_deleted = 0
         if delete_data:
             try:
@@ -360,6 +373,11 @@ class AppApi:
         # to the same database and attachment directory.
         if self.sync_running() and self.sync_account_id == account["id"]:
             return {"error_key": "sync.statusRunning"}
+        # A health scan of this archive would observe the deletion: the
+        # findings must not mix pre- and post-deletion states.
+        if self.health_scan_running() and \
+                self.health_account_id == account["id"]:
+            return {"error_key": "health.scanRunning"}
         try:
             ids = json.loads(message_ids_json) if message_ids_json else []
         except ValueError:
@@ -402,6 +420,12 @@ class AppApi:
     def selectAccount(self, account_id):
         if self.sync_running() and self.sync_account_id != account_id:
             return {"error_key": "sync.switchWhileRunning"}
+        if self.health_scan_running():
+            # Switching accounts invalidates an ongoing scan's results:
+            # cancel it and drop its partial result set so no other
+            # account's findings can ever be served.
+            self._abort_health("account switch")
+            self.last_health = None
         account = accounts.get_account(account_id)
         if account is None:
             return {"error_key": "accounts.notFound"}
@@ -419,6 +443,10 @@ class AppApi:
     def startSync(self, account_id, password, with_attachments=True):
         if self.sync_running():
             return {"error_key": "sync.statusRunning"}
+        # A health scan only reads the archive, so it is cancelled (never
+        # blocked) the moment a synchronization needs the same files.
+        if self.health_scan_running():
+            self._abort_health("synchronization started")
         account = accounts.get_account(account_id)
         if account is None:
             return {"error_key": "accounts.notFound"}
@@ -503,6 +531,222 @@ class AppApi:
         if self.cancel_event:
             self.cancel_event.set()
         return {"ok": True}
+
+    # ---------------------------------------------------------- archive health
+    #
+    # Read-only Archive Health diagnostics. Every endpoint resolves the
+    # active account and reads only its own archive; scans run in the
+    # background like synchronization, never block the interface, and no
+    # check ever modifies, moves or re-downloads an archived file.
+
+    def health_scan_running(self) -> bool:
+        return bool(self.health_thread and self.health_thread.is_alive())
+
+    def _abort_health(self, reason: str = "") -> None:
+        """Cancel an ongoing scan. Scans are read-only, so cancelling is
+        always safe: the partial results simply stay partial."""
+        if self.health_cancel:
+            self.health_cancel.set()
+        if reason:
+            logger.info("health scan cancelled (%s)", reason)
+
+    def _health_abort_reason(self, account_id):
+        """Why an ongoing scan must stop, or None. Re-checked between every
+        batch so the scan can never outlive a lock or an account switch."""
+        if self._locked():
+            return "application locked"
+        active = self.settings.get("active_account_id")
+        if active and str(active) != str(account_id):
+            return "active account changed"
+        return None
+
+    @requires_unlock
+    @user_facing
+    def healthOverview(self):
+        """Archive overview: completeness, storage and sync statistics."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                overview = db.health_overview()
+                sync_runs = db.health_sync_runs(15)
+            overview.update(health.archive_disk_usage(paths["root"]))
+            try:
+                overview["database_bytes"] = os.path.getsize(paths["db"])
+            except OSError:
+                overview["database_bytes"] = None
+            overview["last_health_scan"] = account.get("last_health_scan") \
+                or ""
+            overview["sync_runs"] = sync_runs
+            return overview
+        except Exception as exc:
+            logger.error("health overview failed\n%s", traceback.format_exc())
+            return {"error_key": "health.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def startHealthScan(self, kind):
+        """Start one background health scan ('quick' or 'full')."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.health_scan_running():
+            return {"error_key": "health.alreadyRunning"}
+        if self.sync_running() and self.sync_account_id == account["id"]:
+            return {"error_key": "health.syncRunning"}
+        scan_kind = "full" if str(kind) == "full" else "quick"
+        self.health_cancel = threading.Event()
+        self.health_state = health.HealthState()
+        self.health_account_id = account["id"]
+        scan = health.HealthScan(
+            paths["db"], paths["root"], account["id"],
+            account.get("email") or "", self.health_state,
+            self.health_cancel, scan_kind,
+            abort_check=lambda: self._health_abort_reason(account["id"]))
+        self.health_thread = threading.Thread(
+            target=self._run_health, args=(scan,),
+            name="maildaan-health", daemon=True)
+        self.health_thread.start()
+        return {"ok": True}
+
+    def _run_health(self, scan):
+        account_id = scan.account_id
+        try:
+            result = scan.run()
+        except Exception:
+            logger.error("health scan crashed\n%s", traceback.format_exc())
+            try:
+                scan.state.finish("error", None, "internal error")
+            except Exception:
+                pass
+            result = {"account_id": account_id, "kind": scan.kind,
+                      "status": "error", "summary": None, "findings": [],
+                      "observations": []}
+        finally:
+            self.health_account_id = None
+        if result.get("status") == "completed" and account_id:
+            # Only a scan that ran to completion updates the "last
+            # completed health scan" of this account.
+            stamp = (result.get("summary") or {}).get("finished_at") \
+                or storage.utc_now_iso()
+            try:
+                accounts.update_account(account_id,
+                                        last_health_scan=stamp)
+            except Exception:
+                pass
+        self.last_health = result
+
+    @requires_unlock
+    def getHealthProgress(self):
+        """Snapshot of the running (or last finished) health scan."""
+        if self.health_state:
+            snapshot = self.health_state.snapshot()
+            snapshot["health_account_id"] = self.health_account_id
+            return snapshot
+        return {"running": False, "status": "idle", "kind": None,
+                "stage_key": "", "processed": 0, "total": 0,
+                "percent": 0, "account_id": None, "account_email": "",
+                "elapsed_seconds": 0, "error": "", "summary": None,
+                "health_account_id": None}
+
+    @requires_unlock
+    def cancelHealthScan(self):
+        self._abort_health("user request")
+        return {"ok": True}
+
+    @requires_unlock
+    @user_facing
+    def healthFindings(self, offset, limit, category, status):
+        """One bounded page of the last scan's findings (or observed
+        attachment hashes), optionally filtered. The scan result itself
+        stays server-side: no unlimited inventory is ever transferred."""
+        account, _paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        last = self.last_health
+        if not last or last.get("account_id") != account["id"]:
+            return {"rows": [], "total": 0, "empty_reason": "no_scan"}
+        try:
+            offset = max(0, int(offset or 0))
+            limit = max(1, min(200, int(limit or 25)))
+        except (TypeError, ValueError):
+            offset, limit = 0, 25
+        category = str(category or "").strip()
+        status = str(status or "").strip()
+        # Attachment hashes computed by a full check are observations, not
+        # findings: they are served as their own explicitly labeled page.
+        if status == "observed":
+            observations = [{
+                "category": "attachment",
+                "status": "observed",
+                "path": rel,
+                "observed_hash": digest,
+                "expected_hash": "",
+                "explanation_key": "health.expAttachmentObserved",
+                "message_id": None, "folder_id": None, "subject": "",
+                "folder": "", "detail": "",
+                "verified_at": (last.get("summary") or {}).get(
+                    "finished_at") or "",
+            } for rel, digest in (last.get("observations") or [])]
+            if category and category != "attachment":
+                observations = []
+            return {"rows": observations[offset:offset + limit],
+                    "total": len(observations),
+                    "empty_reason": "empty" if not observations else "rows"}
+        findings = last.get("findings") or []
+        if category:
+            findings = [f for f in findings if f.get("category") == category]
+        if status:
+            findings = [f for f in findings if f.get("status") == status]
+        return {"rows": findings[offset:offset + limit],
+                "total": len(findings),
+                "empty_reason": "empty" if not findings else "rows"}
+
+    @requires_unlock
+    @user_facing
+    def exportHealthReport(self, options_json):
+        """Bilingual Excel workbook of the last health scan (Save As)."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.health_scan_running() and \
+                self.health_account_id == account["id"]:
+            return {"error_key": "health.exportWhileRunning"}
+        last = self.last_health
+        if not last or last.get("account_id") != account["id"]:
+            return {"error_key": "health.noScan"}
+        options = self._parse_options(options_json)
+        self.settings = config.load_settings()
+        lang = (options.get("lang") or self.settings.get("language") or "en")
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = dialogs.save_dialog(
+            "MailDaan", f"maildaan-health-{stamp}.xlsx", extension="xlsx")
+        if not target:
+            return None
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                overview = db.health_overview()
+                sync_runs = db.health_sync_runs(15)
+            overview.update(health.archive_disk_usage(paths["root"]))
+            overview["last_health_scan"] = \
+                account.get("last_health_scan") or ""
+            try:
+                database_bytes = os.path.getsize(paths["db"])
+            except OSError:
+                database_bytes = 0
+            payload = {"health": last, "overview": overview,
+                       "sync_runs": sync_runs,
+                       "database_bytes": database_bytes}
+            summary = export.build_health_report(payload, lang, account,
+                                                 target)
+        except Exception as exc:
+            logger.error("health report generation failed\n%s",
+                         traceback.format_exc())
+            return {"error_key": "export.failed",
+                    "error_detail": str(exc)}
+        return summary
 
     # ------------------------------------------------------------- TLS trust
 
@@ -747,6 +991,10 @@ class AppApi:
             return {"error_key": "accounts.none"}
         if not message_ids:
             return {"ok": True, "completed": 0}
+        # A health scan only reads the archive, but its findings would be
+        # observing the download: it is cancelled instead of racing it.
+        if self.health_scan_running() and self.health_account_id == account["id"]:
+            self._abort_health("attachment download started")
         host = account.get("imap_host")
         username = account.get("email")
         port = account.get("imap_port") or 993

@@ -56,6 +56,10 @@ const state = {
   // holds the part of an executed saved search that the archive controls
   // cannot express (multi-folder, direction, drafts).
   org: freshOrgState(),
+  // Archive Health workspace state (see freshHealthState()). Per account:
+  // reset wholesale on every account switch, and a running scan is
+  // cancelled by the backend before the switch completes.
+  health: freshHealthState(),
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -154,6 +158,7 @@ function activeAccount() {
 const VIEW_TITLES = {
   archive: "nav.archive", sync: "nav.syncEmails", settings: "nav.settings",
   analytics: "nav.analytics", account: "accounts.add", language: "appName",
+  health: "nav.health",
 };
 
 function show(view, opts) {
@@ -179,6 +184,7 @@ function updateNav() {
   $("navArchive").classList.toggle("active", state.view === "archive");
   $("navAnalytics").classList.toggle("active", state.view === "analytics");
   $("navSync").classList.toggle("active", state.view === "sync");
+  $("navHealth").classList.toggle("active", state.view === "health");
   $("navSettings").classList.toggle("active", state.view === "settings");
 }
 
@@ -292,6 +298,11 @@ async function applyLanguage(lang) {
     renderDrillBar();
   }
   if (state.view === "sync") renderSyncScreen();
+  if (state.view === "health") {
+    // The workspace keeps its scan results; only the labels re-render.
+    loadHealthOverview();
+    loadHealthFindings();
+  }
   if (state.view === "settings") loadSettingsForms();
   if (state.view === "analytics") {
     const an = state.analytics;
@@ -490,10 +501,14 @@ async function doSwitch(id) {
   // Same for organization data: tags, stars, notes and collections live in
   // the other account's archive and must never leak across.
   state.org = freshOrgState();
+  // And the same for Archive Health: the backend cancels an ongoing scan
+  // on switch, so the partial results of the previous account must go.
+  state.health = freshHealthState();
   renderAccounts();
   if (state.view === "archive") goArchive();
   if (state.view === "sync") renderSyncScreen();
   if (state.view === "analytics") goAnalytics();
+  if (state.view === "health") goHealth();
 }
 
 /* ------------------------------------------------------- account form (add) */
@@ -1563,6 +1578,591 @@ function failedItemsBlock(r) {
       (r.failed_messages > items.length
         ? " " + esc(t("report.of", "of")) + " " + toDigits(r.failed_messages) : "") +
     ")</div>" + rows + "</div>";
+}
+
+/* ---------------------------------------------------------- archive health */
+
+/* Read-only Archive Health workspace: archive overview, file availability,
+   integrity verification, synchronization health, detailed findings and
+   report export. Nothing here can modify an archived file. */
+
+const HEALTH_FINDINGS_PAGE = 25;
+
+const HEALTH_CATEGORIES = ["eml", "attachment", "message", "sync", "folder",
+  "database", "unreferenced"];
+
+const HEALTH_STATUSES = ["missing", "inaccessible", "invalid_path",
+  "incomplete", "mismatch", "unreferenced", "inconclusive", "unresolved",
+  "error", "observed"];
+
+function freshHealthState() {
+  return {
+    overview: null,       // archive statistics (no scan needed)
+    summary: null,        // summary of the last completed scan
+    scanStatus: "idle",   // idle | running | completed | partial | cancelled | error
+    findings: { rows: [], total: 0, emptyReason: "no_scan" },
+    category: "", status: "", page: 1,
+    pollTimer: null,
+  };
+}
+
+function pascalCase(value) {
+  // "invalid_path" -> "InvalidPath": builds the suffix of one of the
+  // health.* category/status locale keys.
+  return String(value || "").split(/[_\s]+/)
+    .map((part) => part ? part.charAt(0).toUpperCase() + part.slice(1) : "")
+    .join("");
+}
+
+function healthCatLabel(cat) {
+  return t("health.cat" + pascalCase(cat), cat || "—");
+}
+
+function healthStatusLabel(status) {
+  return t("health.status" + pascalCase(status), status || "—");
+}
+
+/* Status → pill class for consistent severity coloring across the cards
+   and the findings table. Verified/healthy states are deliberately not
+   invented: only classifications the backend actually produced. */
+function healthStatusClass(status) {
+  if (["missing", "mismatch", "error", "invalid_path"].indexOf(status) >= 0)
+    return "danger";
+  if (["inaccessible", "inconclusive", "unresolved", "unreferenced",
+       "incomplete"].indexOf(status) >= 0)
+    return "warn";
+  if (status === "observed") return "info";
+  return "";
+}
+
+function healthStatusPill(status) {
+  return '<span class="status-pill ' + (healthStatusClass(status) || "muted") +
+    '">' + esc(healthStatusLabel(status)) + "</span>";
+}
+
+function formatBytes(value) {
+  const n = Number(value);
+  if (value === null || value === undefined || isNaN(n)) return "—";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = n, i = 0;
+  while (size >= 1024 && i < units.length - 1) { size /= 1024; i++; }
+  return toDigits(i === 0 ? size : (Math.round(size * 10) / 10)) + " " + units[i];
+}
+
+function healthNumber(value) {
+  // Unknown is shown as unknown — never as a reassuring zero.
+  if (value === null || value === undefined) return "—";
+  return toDigits(value);
+}
+
+function goHealth() {
+  show("health");
+  state.health = state.health || freshHealthState();
+  loadHealthOverview();
+  loadHealthFindings();
+}
+
+async function loadHealthOverview() {
+  const h = state.health || (state.health = freshHealthState());
+  const res = await api().healthOverview();
+  if (!res || res.error_key) {
+    if (res) reportError(res);
+    $("healthKpis").innerHTML = "";
+    $("healthEmpty").classList.remove("hidden");
+    $("healthEmpty").innerHTML = res
+      ? '<p class="state-text">' + esc(t(res.error_key, "Archive Health is unavailable.")) + "</p>"
+      : "";
+    return;
+  }
+  h.overview = res;
+  $("healthEmpty").classList.add("hidden");
+  renderHealthKpis(res);
+  renderHealthSyncCard(res);
+  renderHealthScanMeta();
+}
+
+function kpiCard(label, value, sub, hint) {
+  return '<div class="an-kpi">' +
+    '<div class="an-kpi-label">' + esc(label) + "</div>" +
+    '<div class="an-kpi-value">' + (value === "—" ? "—" : value) + "</div>" +
+    (sub ? '<div class="an-kpi-sub">' + sub + "</div>" : "") +
+    (hint ? '<div class="an-kpi-hint">' + esc(hint) + "</div>" : "") +
+    "</div>";
+}
+
+function renderHealthKpis(o) {
+  const k = $("healthKpis");
+  const sub = (label, value) =>
+    '<div>' + esc(label) + ": <b>" + healthNumber(value) + "</b></div>";
+  k.innerHTML =
+    kpiCard(t("health.totalMessages", "Archived messages"),
+      healthNumber(o.messages),
+      '<div>' + healthNumber(o.messages_complete) + " " +
+        esc(t("health.complete", "complete")) + " · " +
+        healthNumber(o.messages_incomplete) + " " +
+        esc(t("health.incomplete", "incomplete")) + "</div>") +
+    kpiCard(t("health.attachmentRecords", "Attachment records"),
+      healthNumber(o.attachment_records),
+      sub(t("health.available", "locally available"), o.attachment_records_available) +
+      sub(t("health.notDownloaded", "intentionally not downloaded"),
+          o.attachment_records_not_downloaded),
+      t("health.recordsVsFiles",
+        "Records are metadata rows — not the same as files on disk.")) +
+    kpiCard(t("health.folders", "Folders"),
+      healthNumber(o.folders),
+      sub(t("health.foldersWithError", "folders with error state"),
+          o.folders_with_error)) +
+    kpiCard(t("health.databaseSize", "Database size"),
+      formatBytes(o.database_bytes)) +
+    kpiCard(t("health.emlStorage", "EML files on disk"),
+      healthNumber(o.unique_eml_files),
+      sub(t("health.storageUsage", "storage used"),
+          formatBytes(o.eml_bytes))) +
+    kpiCard(t("health.attachmentStorage", "Attachment files on disk"),
+      healthNumber(o.unique_attachment_files),
+      sub(t("health.storageUsage", "storage used"),
+          formatBytes(o.attachment_bytes)),
+      t("health.metadataIsNotDisk",
+        "Metadata volume is a logical sum and never equals disk usage.")) +
+    kpiCard(t("health.lastSuccessfulSync", "Last successful synchronization"),
+      o.last_successful_sync ? formatDate(o.last_successful_sync) : "—",
+      sub(t("health.syncRuns", "runs in history"), o.sync_runs)) +
+    kpiCard(t("health.lastHealthScan", "Last completed health scan"),
+      o.last_health_scan ? formatDate(o.last_health_scan) : "—");
+}
+
+function healthSection(title, rowsHtml, note) {
+  return '<h2 class="card-title">' + esc(title) + "</h2>" +
+    '<div class="an-compare-table-wrap"><table class="an-compare-table">' +
+    rowsHtml + "</table></div>" +
+    (note ? '<p class="an-chart-sub">' + esc(note) + "</p>" : "");
+}
+
+function kvRowHtml(label, value, num) {
+  return '<tr><td>' + esc(label) + '</td><td' +
+    (num ? ' class="num"' : "") + ">" + (num !== false ? value : esc(value)) +
+    "</td></tr>";
+}
+
+function renderHealthSyncCard(o) {
+  const card = $("healthSyncCard");
+  const runs = o.sync_runs || [];
+  const syncStatusKey = {
+    completed: "statusCompleted", incomplete: "statusIncomplete",
+    cancelled: "statusCancelled", error: "statusError", running: "statusRunning",
+  };
+  const runRow = (r) => {
+    const statusKey = "sync." + (syncStatusKey[r.status] || "statusCompleted");
+    return "<tr><td>" + esc(formatDate(r.finished_at || r.started_at)) +
+      "</td><td>" + esc(t(statusKey, r.status)) + "</td><td class='num'>" +
+      healthNumber(r.new_messages) + " " +
+      esc(t("health.newAbbr", "new")) + "</td><td class='num'>" +
+      healthNumber(r.errors) + " " + esc(t("health.errorsAbbr", "errors")) +
+      "</td></tr>";
+  };
+  const rows = runs.length ? runs.map(runRow).join("") :
+    kvRowHtml(t("health.noSyncHistory", "No synchronization recorded yet"), "—", false);
+  card.innerHTML = healthSection(
+    t("health.syncHealthTitle", "Synchronization health"),
+    kvRowHtml(t("health.lastSyncStatus", "Last synchronization"),
+      t("sync." + (syncStatusKey[o.last_sync_status] || "statusCompleted"),
+        o.last_sync_status || "—"), false) +
+    kvRowHtml(t("health.unresolvedFailures", "Unresolved message-fetch failures"),
+      healthNumber(o.sync_unresolved_failures)) +
+    rows,
+    t("health.syncNote",
+      "Historical failures belong to the runs above; unresolved failures still need another synchronization. Locally deleted messages are never counted as failures."));
+}
+
+function renderHealthScanMeta() {
+  const h = state.health;
+  const box = $("healthScanMeta");
+  const s = h ? h.summary : null;
+  if (!s) {
+    box.innerHTML = '<span class="an-note">' + icon("info") +
+      esc(t("health.noScanYet",
+        "Run a Quick Check or Full Check to verify this archive.")) + "</span>";
+    return;
+  }
+  const kind = s.kind === "full"
+    ? t("health.fullCheck", "Full Check") : t("health.quickCheck", "Quick Check");
+  const statusKey = {
+    completed: "health.statusCompleted", partial: "health.statusPartial",
+    cancelled: "health.statusCancelled", error: "health.statusError",
+  }[s.status] || "health.statusUnknown";
+  const cancelNote = h.scanNote ? '<span class="an-note warn">' +
+    esc(h.scanNote) + "</span>" : "";
+  box.innerHTML =
+    '<span class="an-note">' + esc(kind) + " · " +
+      esc(t(statusKey, s.status)) + "</span>" +
+    "<span>" + esc(t("health.scanTime", "Scan time")) + ": <b>" +
+      (s.started_at ? formatDate(s.started_at) : "—") + "</b></span>" +
+    "<span>" + esc(t("health.findings", "Findings")) + ": <b>" +
+      toDigits(s.findings_total || 0) + "</b></span>" +
+    (s.elapsed ? "<span>" + esc(t("health.elapsed", "Elapsed")) + ": <b>" +
+      formatDuration(s.elapsed || 0) + "</b></span>" : "") +
+    cancelNote;
+  $("btnHealthExport").disabled = false;
+}
+
+function bindHealthButtons() {
+  $("btnHealthQuick").addEventListener("click", () => startHealthScan("quick"));
+  $("btnHealthFull").addEventListener("click", () => startHealthScan("full"));
+  $("btnHealthCancel").addEventListener("click", () => {
+    showModal(t("health.cancelTitle", "Cancel health scan"),
+      esc(t("health.cancelConfirm",
+        "Are you sure you want to cancel the health scan? Partial results are kept.")), [
+      { label: t("common.no", "No"), primary: true },
+      { label: t("common.yes", "Yes"), danger: true, onClick: () => api().cancelHealthScan() },
+    ]);
+  });
+  $("btnHealthExport").addEventListener("click", onHealthExport);
+  $("healthFilterCategory").addEventListener("change", () => {
+    state.health.category = $("healthFilterCategory").value;
+    state.health.page = 1;
+    loadHealthFindings();
+  });
+  $("healthFilterStatus").addEventListener("change", () => {
+    state.health.status = $("healthFilterStatus").value;
+    state.health.page = 1;
+    loadHealthFindings();
+  });
+}
+
+function fillHealthFilters() {
+  const cat = $("healthFilterCategory");
+  const st = $("healthFilterStatus");
+  const h = state.health;
+  cat.innerHTML = '<option value="">' +
+    esc(t("health.allCategories", "All categories")) + "</option>" +
+    HEALTH_CATEGORIES.map((c) =>
+      '<option value="' + c + '">' + esc(healthCatLabel(c)) + "</option>").join("");
+  st.innerHTML = '<option value="">' +
+    esc(t("health.allStatuses", "All statuses")) + "</option>" +
+    HEALTH_STATUSES.map((s) =>
+      '<option value="' + s + '">' + esc(healthStatusLabel(s)) + "</option>").join("");
+  cat.value = h.category;
+  st.value = h.status;
+}
+
+async function startHealthScan(kind) {
+  const res = await api().startHealthScan(kind);
+  if (!res || res.error_key) { if (res) reportError(res); return; }
+  state.health = state.health || freshHealthState();
+  state.health.summary = null;
+  state.health.scanStatus = "running";
+  state.health.scanNote = "";
+  $("healthEmpty").classList.add("hidden");
+  pollHealth();
+}
+
+let healthPollErrorShown = false;
+async function pollHealth() {
+  const h = state.health || (state.health = freshHealthState());
+  if (h.pollTimer) clearTimeout(h.pollTimer);
+  const s = await api().getHealthProgress();
+  if (!s || s.error_key) {
+    if (s && s.error_key && !healthPollErrorShown) {
+      reportError(s, { toast: true });
+      healthPollErrorShown = true;
+    }
+    h.pollTimer = setTimeout(pollHealth, 2000);
+    return;
+  }
+  healthPollErrorShown = false;
+  if (state.view === "health") renderHealthProgress(s);
+  if (s.running) {
+    h.pollTimer = setTimeout(pollHealth, 500);
+    return;
+  }
+  h.pollTimer = null;
+  h.scanStatus = s.status;
+  h.summary = s.summary || null;
+  // A scan that was cancelled, failed, or produced partial results keeps
+  // its exact status — never displayed as completed.
+  if (s.status === "cancelled")
+    h.scanNote = t("health.cancelledNote",
+      "Cancelled: partial results only — some stages did not run.");
+  else if (s.status === "error")
+    h.scanNote = t("health.errorNote", "The scan failed before finishing.");
+  else if (s.status === "partial")
+    h.scanNote = t("health.partialNote",
+      "The database check failed; the file checks still ran with what the database could give.");
+  else h.scanNote = "";
+  if (state.view === "health") {
+    renderHealthScanMeta();
+    loadHealthOverview();
+    loadHealthFindings();
+  }
+}
+
+function renderHealthProgress(s) {
+  const box = $("healthProgress");
+  $("btnHealthCancel").classList.toggle("hidden", !s.running);
+  if (!s.running) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const stage = t(s.stage_key || "health.stageRunning",
+    s.stage_key || "Running");
+  box.innerHTML =
+    '<div class="progress-head"><span class="plabel">' +
+      esc(t("health.scanRunning", "Health scan running")) + " — " + esc(stage) +
+      "</span><span class='pct'>" + toDigits(s.percent || 0) + "%</span></div>" +
+    '<div class="progress-track"><div class="progress-fill" style="width:' +
+      (s.percent || 0) + '%"></div></div>' +
+    '<div class="progress-count">' + toDigits(s.processed || 0) + " / " +
+      toDigits(s.total || 0) + " · " + esc(t("health.elapsed", "Elapsed")) +
+      " " + formatDuration(s.elapsed_seconds || 0) + "</div>";
+}
+
+function renderHealthSummaryCards() {
+  const h = state.health;
+  const s = h ? h.summary : null;
+  // Database card: shows the last scan's database verification results.
+  const db = $("healthDbCard");
+  if (!s) {
+    db.innerHTML = healthSection(
+      t("health.dbVerificationTitle", "Database verification"),
+      kvRowHtml(t("health.dbQuickCheck", "SQLite quick check"), "—", false),
+      t("health.noScanYetShort", "Run a check to verify the database."));
+  } else {
+    const integrity = s.kind === "full"
+      ? (s.database_integrity_check === "ok"
+        ? t("health.ok", "OK") : t("health.problemsFound", "Problems found"))
+      : t("health.notRunInQuick", "Not run in a Quick Check");
+    const fkRaw = s.database_foreign_key_check;
+    const fk = fkRaw === "ok" ? t("health.ok", "OK")
+      : (fkRaw === "not_run"
+        ? t("health.notRunInQuick", "Not run in a Quick Check")
+        : (s.kind === "full" ? t("health.problemsFound", "Problems found")
+           : t("health.notRunInQuick", "Not run in a Quick Check")));
+    const quickOk = s.database_quick_check === "ok";
+    db.innerHTML = healthSection(
+      t("health.dbVerificationTitle", "Database verification"),
+      kvRowHtml(t("health.dbQuickCheck", "SQLite quick check"),
+        quickOk ? t("health.ok", "OK")
+          : t("health.problemsFound", "Problems found"), false) +
+      kvRowHtml(t("health.dbIntegrityCheck", "SQLite integrity check"),
+        integrity, false) +
+      kvRowHtml(t("health.dbForeignKeyCheck", "Foreign-key consistency"),
+        fk, false) +
+      kvRowHtml(t("health.orphanRecords", "Orphan record checks"),
+        (s.database_orphans && Object.keys(s.database_orphans).length)
+          ? t("health.problemsFound", "Problems found")
+          : t("health.ok", "OK"), false));
+  }
+
+  // File availability card.
+  const files = $("healthFilesCard");
+  const availability = (label, present, missing, inaccessible, invalid) =>
+    kvRowHtml(label,
+      '<span>' + healthNumber(present) + " " + esc(t("health.present", "present")) +
+      (missing ? ' · <b class="danger-text">' + toDigits(missing) + " " +
+        esc(t("health.missing", "missing")) + "</b>" : "") +
+      (inaccessible ? " · " + toDigits(inaccessible) + " " +
+        esc(t("health.inaccessible", "inaccessible")) : "") +
+      (invalid ? " · " + toDigits(invalid) + " " +
+        esc(t("health.invalid", "invalid paths")) : "") + "</span>", false);
+  if (!s) {
+    files.innerHTML = healthSection(
+      t("health.fileAvailabilityTitle", "File availability"),
+      kvRowHtml(t("health.emlFiles", "Referenced EML files"), "—", false) +
+      kvRowHtml(t("health.attachmentFiles", "Referenced attachment files"),
+        "—", false),
+      t("health.noScanYetShort", "Run a check to verify file availability."));
+  } else {
+    files.innerHTML = healthSection(
+      t("health.fileAvailabilityTitle", "File availability"),
+      availability(t("health.emlFiles", "Referenced EML files"),
+        s.eml_present, s.eml_missing, s.eml_inaccessible, s.eml_invalid_path) +
+      availability(t("health.attachmentFiles", "Referenced attachment files"),
+        s.attachments_present, s.attachments_missing,
+        s.attachments_inaccessible, s.attachments_invalid_path) +
+      kvRowHtml(t("health.notDownloaded", "Attachments intentionally not downloaded"),
+        healthNumber(s.attachments_not_downloaded)) +
+      kvRowHtml(t("health.incompleteMessages", "Incomplete messages"),
+        healthNumber(s.messages_incomplete)));
+  }
+
+  // Integrity card — hashing is only meaningful after a full scan.
+  const integrityCard = $("healthIntegrityCard");
+  if (!s || s.kind !== "full") {
+    integrityCard.innerHTML = healthSection(
+      t("health.integrityTitle", "Integrity verification"),
+      kvRowHtml(t("health.emlHashVerification", "EML hash verification"),
+        s ? t("health.quickOnly", "Quick Check does not hash files.")
+          : "—", false) +
+      kvRowHtml(t("health.attachmentHashes", "Attachment hash observations"),
+        t("health.fullCheckOnly", "Computed only by a Full Check."), false),
+      t("health.integrityNote",
+        "A stored message hash is a valid reference for the exact stored file, including the partial EML of a message archived without attachments."));
+  } else {
+    const verified = (s.eml_verified || 0) + (s.eml_verified_partial || 0);
+    integrityCard.innerHTML = healthSection(
+      t("health.integrityTitle", "Integrity verification"),
+      kvRowHtml(t("health.emlHashVerification", "EML files verified against their reference hash"),
+        healthNumber(verified) +
+          (s.eml_verified_partial
+            ? '<span class="an-kpi-sub">(' + toDigits(s.eml_verified) + " " +
+              esc(t("health.complete", "complete")) + " · " +
+              toDigits(s.eml_verified_partial) + " " +
+              esc(t("health.partialFiles", "partial")) + ")</span>" : ""),
+        false) +
+      kvRowHtml(t("health.emlMismatch", "EML hash mismatches"),
+        healthNumber(s.eml_mismatch)) +
+      kvRowHtml(t("health.emlInconclusive", "Inconclusive (file changed during scan)"),
+        healthNumber(s.eml_hash_inconclusive)) +
+      kvRowHtml(t("health.attachmentHashes", "Attachment files hashed (observations)"),
+        healthNumber(s.attachment_files_observed)) +
+      kvRowHtml(t("health.unreferencedFiles", "Unreferenced files found"),
+        healthNumber((s.unreferenced_eml || 0) + (s.unreferenced_attachments || 0))),
+      t("health.observedNote",
+        "Attachment hashes are observations of the current files — no trusted reference hash exists, so they are not verified integrity results."));
+  }
+}
+
+async function loadHealthFindings() {
+  const h = state.health || (state.health = freshHealthState());
+  fillHealthFilters();
+  renderHealthSummaryCards();
+  const offset = (h.page - 1) * HEALTH_FINDINGS_PAGE;
+  const res = await api().healthFindings(offset, HEALTH_FINDINGS_PAGE,
+    h.category, h.status);
+  if (!res || res.error_key) {
+    if (res) reportError(res);
+    $("healthFindings").innerHTML = "";
+    return;
+  }
+  h.findings = res;
+  renderHealthFindings();
+}
+
+function renderHealthFindings() {
+  const h = state.health;
+  const box = $("healthFindings");
+  const res = h.findings;
+  if (res.emptyReason === "no_scan") {
+    box.innerHTML = '<div class="an-empty" style="padding:30px 16px">' +
+      icon("shield") +
+      '<p class="state-title">' + esc(t("health.noScanTitle", "No health scan yet")) + "</p>" +
+      '<p class="state-text">' + esc(t("health.noScanBody",
+        "Run a Quick Check or Full Check to see detailed findings.")) + "</p></div>";
+    $("healthFindingsPager").innerHTML = "";
+    return;
+  }
+  if (!res.rows.length) {
+    box.innerHTML = '<div class="an-empty" style="padding:30px 16px">' +
+      icon("check") +
+      '<p class="state-title">' + esc(t("health.noFindingsTitle", "No findings")) + "</p>" +
+      '<p class="state-text">' + esc(t("health.noFindingsBody",
+        "No findings match the current filter.")) + "</p></div>";
+    $("healthFindingsPager").innerHTML = "";
+    return;
+  }
+  const hashCell = (value) =>
+    value ? '<span class="health-hash" title="' + esc(value) + '">' +
+      esc(value) + "</span>" : "—";
+  const rows = res.rows.map((f) => {
+    const affected = f.path || f.subject || "—";
+    const actions = f.message_id
+      ? '<button class="btn small" data-health-msg="' + f.message_id + '">' +
+          esc(t("health.showMessage", "Show message")) + "</button>"
+      : (f.folder_id
+        ? '<button class="btn small" data-health-folder="' + f.folder_id + '">' +
+            esc(t("health.showFolder", "Show folder")) + "</button>"
+        : "");
+    return "<tr>" +
+      "<td>" + esc(healthCatLabel(f.category)) + "</td>" +
+      "<td>" + healthStatusPill(f.status) + "</td>" +
+      '<td class="health-affected" title="' + esc(affected) + '">' +
+        (f.message_id ? "[#" + toDigits(f.message_id) + "] " : "") +
+        esc(affected) + "</td>" +
+      "<td>" + esc(f.folder || "—") + "</td>" +
+      '<td class="health-expl" dir="auto">' +
+        esc(t(f.explanation_key, f.explanation_key || "")) +
+        (f.detail ? " — " + esc(f.detail) : "") + "</td>" +
+      "<td>" + esc(f.verified_at ? formatDate(f.verified_at) : "—") + "</td>" +
+      "<td>" + hashCell(f.expected_hash) + "</td>" +
+      "<td>" + hashCell(f.observed_hash) + "</td>" +
+      '<td class="health-actions">' + actions + "</td>" +
+    "</tr>";
+  }).join("");
+  box.innerHTML = '<div class="health-table-wrap"><table class="health-table">' +
+    "<thead><tr>" +
+    "<th>" + esc(t("health.colCategory", "Category")) + "</th>" +
+    "<th>" + esc(t("health.colStatus", "Status")) + "</th>" +
+    "<th>" + esc(t("health.colAffected", "Affected message or file")) + "</th>" +
+    "<th>" + esc(t("health.colFolder", "Folder")) + "</th>" +
+    "<th>" + esc(t("health.colExplanation", "Explanation")) + "</th>" +
+    "<th>" + esc(t("health.colVerifiedAt", "Verified at")) + "</th>" +
+    "<th>" + esc(t("health.colExpectedHash", "Expected hash")) + "</th>" +
+    "<th>" + esc(t("health.colObservedHash", "Observed hash")) + "</th>" +
+    "<th></th>" +
+    "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+  box.querySelectorAll("[data-health-msg]").forEach((btn) =>
+    btn.addEventListener("click", () =>
+      openMessageFromHealth(Number(btn.getAttribute("data-health-msg")))));
+  box.querySelectorAll("[data-health-folder]").forEach((btn) =>
+    btn.addEventListener("click", () =>
+      openFolderFromHealth(Number(btn.getAttribute("data-health-folder")))));
+  renderHealthPager();
+}
+
+function renderHealthPager() {
+  const h = state.health;
+  const res = h.findings;
+  const pages = Math.max(1, Math.ceil(res.total / HEALTH_FINDINGS_PAGE));
+  const cur = Math.min(h.page, pages);
+  const from = (cur - 1) * HEALTH_FINDINGS_PAGE + 1;
+  const to = Math.min(res.total, cur * HEALTH_FINDINGS_PAGE);
+  $("healthFindingsPager").innerHTML =
+    "<span>" + esc(t("health.showing", "Showing")) + " " +
+      toDigits(from) + "–" + toDigits(to) + " " +
+      esc(t("health.of", "of")) + " " + toDigits(res.total) + "</span>" +
+    '<span class="health-pager-btns">' +
+    '<button class="btn small" id="healthPgPrev" ' +
+      (cur <= 1 ? "disabled" : "") + ">" +
+      esc(t("list.prev", "Previous")) + "</button>" +
+    '<button class="btn small" id="healthPgNext" ' +
+      (cur >= pages ? "disabled" : "") + ">" +
+      esc(t("list.next", "Next")) + "</button>" +
+    "</span>";
+  const prev = $("healthPgPrev"), next = $("healthPgNext");
+  if (prev) prev.addEventListener("click", () => {
+    h.page = Math.max(1, cur - 1); loadHealthFindings();
+  });
+  if (next) next.addEventListener("click", () => {
+    h.page = Math.min(pages, cur + 1); loadHealthFindings();
+  });
+}
+
+function openMessageFromHealth(messageId) {
+  goArchive();
+  openMessage(messageId);
+}
+
+function openFolderFromHealth(folderId) {
+  state.filters.folder_id = folderId;
+  state.page = 1;
+  goArchive();
+  const sel = $("filterFolder");
+  if (sel) sel.value = folderId;
+}
+
+async function onHealthExport() {
+  const btn = $("btnHealthExport");
+  btn.disabled = true;
+  try {
+    const res = await api().exportHealthReport(JSON.stringify({}));
+    if (!res) { /* user cancelled the save dialog: silent */ }
+    else if (res.error_key) reportError(res);
+    else toast(t("health.exportDone",
+      "Health report saved."), "success");
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 /* ---------------------------------------------------- certificate trust */
@@ -4698,6 +5298,14 @@ function requestExit() {
         { label: t("common.no", "No"), primary: true },
         { label: t("common.yes", "Yes"), danger: true, onClick: () => api().exitApp(true) },
       ]);
+  } else if (state.health && state.health.pollTimer) {
+    // A health scan is read-only, but its results would be incomplete:
+    // confirm instead of silently cutting it off.
+    showModal(t("common.confirmExit", "Exit MailDaan?"),
+      esc(t("health.scanActiveExit", "A health scan is still running.")), [
+        { label: t("common.no", "No"), primary: true },
+        { label: t("common.yes", "Yes"), danger: true, onClick: () => api().exitApp(true) },
+      ]);
   } else {
     api().exitApp();
   }
@@ -4709,10 +5317,12 @@ function bindOnce() {
   $("navArchive").addEventListener("click", goArchive);
   $("navAnalytics").addEventListener("click", goAnalytics);
   $("navSync").addEventListener("click", () => { show("sync"); renderSyncScreen(); });
+  $("navHealth").addEventListener("click", goHealth);
   $("navSettings").addEventListener("click", () => { show("settings"); loadSettingsForms(); });
   $("btnExport").addEventListener("click", openReportDialog);
   $("btnTheme").addEventListener("click", toggleTheme);
   $("btnLang").addEventListener("click", toggleLanguage);
+  bindHealthButtons();
   $("btnUpdate").addEventListener("click", (e) => { e.stopPropagation(); toggleUpdatePopover(); });
   $("btnExit").addEventListener("click", requestExit);
   $("btnLangFa").addEventListener("click", () => chooseLanguage("fa"));

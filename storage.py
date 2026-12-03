@@ -1115,6 +1115,140 @@ class ArchiveDB:
                 (utc_now_iso(), status, new_messages, deduped, errors, elapsed, log_id))
             self.conn.commit()
 
+    # -------------------------------------------------------- archive health
+    #
+    # Read-only aggregates for the Archive Health workspace. Everything
+    # here is a cheap SQL aggregation over the existing schema — no new
+    # table, no persisted hash, nothing written.
+
+    def health_overview(self) -> dict:
+        """Archive completeness and storage figures for the overview.
+
+        Counts stay strictly separate: message rows, attachment *records*
+        (one per archived message part) and unique physical files, because
+        deduplication means records and files never match one to one.
+        Unknown values are reported as None, never as a misleading 0.
+        """
+        with self._lock:
+            msgs = self.conn.execute(
+                "SELECT COUNT(*) AS n, "
+                "SUM(CASE WHEN complete=1 THEN 1 ELSE 0 END) AS complete, "
+                "SUM(CASE WHEN complete=0 THEN 1 ELSE 0 END) AS incomplete, "
+                "COALESCE(SUM(size),0) AS message_bytes "
+                "FROM messages").fetchone()
+            atts = self.conn.execute(
+                "SELECT COUNT(*) AS n, "
+                "SUM(CASE WHEN COALESCE(relpath,'')<>'' THEN 1 ELSE 0 END) "
+                "AS available, "
+                "SUM(CASE WHEN COALESCE(relpath,'')='' THEN 1 ELSE 0 END) "
+                "AS not_downloaded, "
+                "COALESCE(SUM(size),0) AS metadata_bytes "
+                "FROM attachments").fetchone()
+            folders = self.conn.execute(
+                "SELECT COUNT(*) AS n, "
+                "SUM(CASE WHEN has_error THEN 1 ELSE 0 END) AS with_error "
+                "FROM folders").fetchone()
+            eml_files = self.conn.execute(
+                "SELECT COUNT(DISTINCT eml_relpath) AS n "
+                "FROM messages WHERE COALESCE(eml_relpath,'')<>''").fetchone()
+            att_files = self.conn.execute(
+                "SELECT COUNT(DISTINCT relpath) AS n FROM attachments "
+                "WHERE COALESCE(relpath,'')<>''").fetchone()
+            last_sync = self.conn.execute(
+                "SELECT finished_at, status FROM sync_log "
+                "WHERE finished_at IS NOT NULL AND status IN "
+                "('completed','incomplete') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            last_run = self.conn.execute(
+                "SELECT finished_at, status FROM sync_log "
+                "WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            sync_totals = self.conn.execute(
+                "SELECT COUNT(*) AS runs, "
+                "SUM(CASE WHEN status IN ('completed','incomplete') "
+                "THEN 1 ELSE 0 END) AS ok, "
+                "SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS failed "
+                "FROM sync_log WHERE finished_at IS NOT NULL").fetchone()
+            unresolved = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM sync_failures sf "
+                "JOIN folders f ON f.id=sf.folder_id "
+                "WHERE sf.uidvalidity=f.uidvalidity").fetchone()
+            return {
+                "messages": msgs["n"],
+                "messages_complete": msgs["complete"],
+                "messages_incomplete": msgs["incomplete"],
+                "message_metadata_bytes": msgs["message_bytes"],
+                "attachment_records": atts["n"],
+                "attachment_records_available": atts["available"],
+                "attachment_records_not_downloaded": atts["not_downloaded"],
+                "attachment_metadata_bytes": atts["metadata_bytes"],
+                "unique_attachment_files": att_files["n"],
+                "unique_eml_files": eml_files["n"],
+                "folders": folders["n"],
+                "folders_with_error": folders["with_error"],
+                "sync_runs": sync_totals["runs"],
+                "sync_runs_successful": sync_totals["ok"],
+                "sync_runs_failed": sync_totals["failed"],
+                "sync_unresolved_failures": unresolved["n"],
+                "last_successful_sync": (last_sync["finished_at"]
+                                         if last_sync else None),
+                "last_sync_status": (last_run["status"] if last_run else None),
+                "last_sync_at": (last_run["finished_at"] if last_run else None),
+            }
+
+    def health_sync_runs(self, limit: int = 15) -> list:
+        """Most recent finished synchronization runs (history, not status)."""
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT id, started_at, finished_at, status, new_messages, "
+                "deduped, errors, elapsed_seconds FROM sync_log "
+                "WHERE finished_at IS NOT NULL ORDER BY id DESC "
+                "LIMIT ?", (max(1, int(limit)),)).fetchall()]
+
+    def health_sync_failures(self) -> list:
+        """Per-message failures that are still unresolved.
+
+        A row only counts while its UIDVALIDITY matches the folder's
+        current epoch — an older flag no longer identifies any message,
+        and the caller must not present it as a current problem.
+        """
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT sf.folder_id, f.imap_name, f.display_name, sf.uid, "
+                "sf.reason, sf.attempts, sf.last_attempt, sf.uidvalidity, "
+                "f.uidvalidity = sf.uidvalidity AS unresolved "
+                "FROM sync_failures sf JOIN folders f ON f.id=sf.folder_id "
+                "ORDER BY sf.last_attempt DESC").fetchall()]
+
+    def health_message_rows(self):
+        """Cursor over every message row needed for file verification.
+
+        Single-consumer iteration: the health scan owns this connection
+        and pulls batches with fetchmany(), so memory stays bounded for
+        large archives.
+        """
+        return self.conn.execute(
+            "SELECT id, subject, content_hash, eml_relpath, complete "
+            "FROM messages ORDER BY id")
+
+    def health_attachment_rows(self):
+        """Cursor over every attachment record needed for verification."""
+        return self.conn.execute(
+            "SELECT a.id, a.message_id, a.filename, a.relpath, a.size, "
+            "m.subject AS message_subject "
+            "FROM attachments a LEFT JOIN messages m ON m.id=a.message_id "
+            "ORDER BY a.id")
+
+    def referenced_relpaths(self) -> set:
+        """Archive-relative paths (forward slashes) referenced by records."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT eml_relpath AS p FROM messages "
+                "WHERE COALESCE(eml_relpath,'')<>'' "
+                "UNION SELECT relpath FROM attachments "
+                "WHERE COALESCE(relpath,'')<>''").fetchall()
+        return {str(r["p"]).replace("\\", "/") for r in rows}
+
     # ------------------------------------------------------ organization api
     #
     # Local tags, starred flags, notes, saved searches and manual
