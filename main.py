@@ -995,6 +995,204 @@ class AppApi:
                     "error_detail": str(exc)}
         return {"ok": True, "path": target}
 
+    # ------------------------------------------------------- organization
+    #
+    # Local tags, starred messages, notes, saved searches and manual
+    # collections. Every endpoint resolves the active account and works only
+    # on its own archive database, so organization data can never cross
+    # accounts; all data stays local and nothing touches IMAP.
+
+    def _org_db(self):
+        """Archive of the active account, or an error payload."""
+        account, paths = self._active_paths()
+        if account is None:
+            return None, {"error_key": "accounts.none"}
+        return storage.ArchiveDB(paths["db"]), None
+
+    @staticmethod
+    def _ids_json(value):
+        """Parse a JSON list of message ids; a malformed payload matches
+        nothing rather than raising."""
+        try:
+            data = json.loads(value) if value else []
+        except ValueError:
+            return []
+        return [int(i) for i in data if i is not None] if isinstance(data, list) else []
+
+    @requires_unlock
+    @user_facing
+    def listOrganization(self):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            return db.list_organization()
+
+    @requires_unlock
+    @user_facing
+    def saveTag(self, name, color=""):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            tag_id = db.create_tag(name, color)
+        if tag_id is None:
+            return {"error_key": "org.nameEmptyOrTaken"}
+        return {"id": tag_id}
+
+    @requires_unlock
+    @user_facing
+    def updateTag(self, tag_id, name, color=""):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            ok = db.update_tag(int(tag_id), name, color)
+        return {"ok": ok} if ok else {"error_key": "org.nameEmptyOrTaken"}
+
+    @requires_unlock
+    @user_facing
+    def deleteTag(self, tag_id):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            ok = db.delete_tag(int(tag_id))
+        return {"ok": ok}
+
+    @requires_unlock
+    @user_facing
+    def tagMessages(self, message_ids_json, add_tags_json, remove_tags_json):
+        db, err = self._org_db()
+        if err:
+            return err
+        ids = self._ids_json(message_ids_json)
+        try:
+            adds = json.loads(add_tags_json) if add_tags_json else []
+            rems = json.loads(remove_tags_json) if remove_tags_json else []
+        except ValueError:
+            return {"error_key": "common.internalError"}
+        with db:
+            applied = db.set_message_tags(ids, adds or [], rems or [])
+        return {"applied": applied}
+
+    @requires_unlock
+    @user_facing
+    def setStarred(self, message_ids_json, starred):
+        db, err = self._org_db()
+        if err:
+            return err
+        ids = self._ids_json(message_ids_json)
+        with db:
+            applied = db.set_starred(ids, bool(starred))
+        return {"applied": applied}
+
+    @requires_unlock
+    @user_facing
+    def saveNote(self, message_id, text):
+        db, err = self._org_db()
+        if err:
+            return err
+        body = text if isinstance(text, str) else (str(text) if text is not None else "")
+        if len(body) > storage.NOTE_MAX:
+            return {"error_key": "org.noteTooLong", "error_detail": str(storage.NOTE_MAX)}
+        with db:
+            ok = db.set_note(int(message_id), body)
+        return {"ok": ok} if ok else {"error_key": "viewer.notFound"}
+
+    @requires_unlock
+    @user_facing
+    def saveCollection(self, name):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            collection_id = db.create_collection(name)
+        if collection_id is None:
+            return {"error_key": "org.nameEmptyOrTaken"}
+        return {"id": collection_id}
+
+    @requires_unlock
+    @user_facing
+    def updateCollection(self, collection_id, name):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            ok = db.update_collection(int(collection_id), name)
+        return {"ok": ok} if ok else {"error_key": "org.nameEmptyOrTaken"}
+
+    @requires_unlock
+    @user_facing
+    def deleteCollection(self, collection_id):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            ok = db.delete_collection(int(collection_id))
+        return {"ok": ok}
+
+    @requires_unlock
+    @user_facing
+    def updateCollectionMembers(self, collection_id, add_ids_json, remove_ids_json):
+        db, err = self._org_db()
+        if err:
+            return err
+        try:
+            adds = json.loads(add_ids_json) if add_ids_json else []
+            rems = json.loads(remove_ids_json) if remove_ids_json else []
+        except ValueError:
+            return {"error_key": "common.internalError"}
+        with db:
+            applied = db.update_collection_members(int(collection_id), adds or [], rems or [])
+        return {"applied": applied}
+
+    @requires_unlock
+    @user_facing
+    def saveSearch(self, name, filters_json):
+        db, err = self._org_db()
+        if err:
+            return err
+        filters = {}
+        try:
+            parsed = json.loads(filters_json) if filters_json else {}
+            if isinstance(parsed, dict):
+                filters = parsed
+        except ValueError:
+            return {"error_key": "common.internalError"}
+        with db:
+            search_id = db.create_saved_search(name, filters)
+        if search_id is None:
+            return {"error_key": "org.nameEmptyOrTaken"}
+        return {"id": search_id}
+
+    @requires_unlock
+    @user_facing
+    def updateSearch(self, search_id, name, filters_json):
+        db, err = self._org_db()
+        if err:
+            return err
+        filters = {}
+        try:
+            parsed = json.loads(filters_json) if filters_json else {}
+            if isinstance(parsed, dict):
+                filters = parsed
+        except ValueError:
+            return {"error_key": "common.internalError"}
+        with db:
+            ok = db.update_saved_search(int(search_id), name, filters)
+        return {"ok": ok} if ok else {"error_key": "org.nameEmptyOrTaken"}
+
+    @requires_unlock
+    @user_facing
+    def deleteSearch(self, search_id):
+        db, err = self._org_db()
+        if err:
+            return err
+        with db:
+            ok = db.delete_saved_search(int(search_id))
+        return {"ok": ok}
+
     # ------------------------------------------------------------ external
 
     @requires_unlock

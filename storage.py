@@ -1,11 +1,13 @@
 """MailDaan local SQLite archive storage."""
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import datetime as _dt
 
 import config
@@ -120,6 +122,60 @@ CREATE INDEX IF NOT EXISTS idx_msg_folders_folder ON message_folders(folder_id);
 CREATE INDEX IF NOT EXISTS idx_msg_folders_msg ON message_folders(message_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_msg ON attachments(message_id);
 CREATE INDEX IF NOT EXISTS idx_contacts_domain ON contacts(domain);
+
+-- Local organization metadata (tags, starred flags, notes, saved searches
+-- and manual collections). Purely local: nothing here is ever synchronized
+-- with IMAP and every row belongs to this one account database. Rows keyed
+-- by message cascade away with a permanently deleted message; deleting a
+-- tag or collection removes only the associations, never a message.
+CREATE TABLE IF NOT EXISTS tags (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '',
+    created_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_name ON tags(name_norm);
+CREATE TABLE IF NOT EXISTS message_tags (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_message_tags_tag ON message_tags(tag_id);
+-- Star flag and private plain-text note: one lazily created row per
+-- message, so the starred state survives restarts with the note.
+CREATE TABLE IF NOT EXISTS message_meta (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    starred INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_message_meta_starred
+    ON message_meta(starred) WHERE starred=1;
+CREATE TABLE IF NOT EXISTS collections (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    created_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_name ON collections(name_norm);
+CREATE TABLE IF NOT EXISTS collection_messages (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    added_at TEXT,
+    PRIMARY KEY (collection_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_collection_messages_msg ON collection_messages(message_id);
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    filters TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_searches_name
+    ON saved_searches(name_norm);
 """
 
 # FTS5 full-text index over the normalized search representation of every
@@ -158,6 +214,37 @@ def normalize_text(value: str) -> str:
         return ""
     text = value.translate(_PERSIAN_MAP).casefold()
     return _CONTROL_RE.sub("", text)
+
+
+def normalize_name(value: str) -> str:
+    """Normalize a user-chosen tag/collection/saved-search name.
+
+    NFKC folds presentation forms and ligatures, the Persian map unifies
+    ي/ك variants, case folding handles English, and whitespace collapse
+    treats ' Work ', 'work' and 'WORK' — and their Persian counterparts —
+    as the same name, so the unique index catches duplicates no matter how
+    they were typed. Returns '' for an empty name.
+    """
+    if not value:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value)).translate(_PERSIAN_MAP)
+    return " ".join(_CONTROL_RE.sub(" ", text.casefold()).split())
+
+
+# Restrained tag color palette (shared with the frontend). An empty or
+# unknown color falls back to neutral gray; color is never the only cue —
+# every tag always carries its name next to the dot.
+TAG_COLORS = frozenset({
+    "gray", "red", "orange", "amber", "green", "teal", "blue", "purple",
+})
+
+# Maximum length of one private note: the field is a plain-text memo, and
+# the cap keeps a stray paste from writing megabytes through the bridge.
+NOTE_MAX = 8000
+
+
+def tag_color(value: str) -> str:
+    return value if value in TAG_COLORS else "gray"
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -600,6 +687,11 @@ class ArchiveDB:
                 "SELECT id FROM messages WHERE content_hash=? AND complete=1",
                 (msg["content_hash"],)).fetchone()
             if existing:
+                # The partial row is dropped, so its local organization
+                # metadata (tags, collections, star, note) moves to the
+                # surviving complete row instead of dying with it. Must run
+                # inside this lock: _transfer_message_meta is lock-free.
+                self._transfer_message_meta(partial_msg_id, existing["id"])
                 self.conn.execute("DELETE FROM messages WHERE id=?", (partial_msg_id,))
                 self.conn.commit()
                 return False
@@ -616,6 +708,54 @@ class ArchiveDB:
                      att["mime_type"], att["relpath"]))
             self.conn.commit()
             return True
+
+    def _transfer_message_meta(self, from_id: int, to_id: int) -> None:
+        """Move local organization metadata to a surviving message row.
+
+        Lock-free internal helper: callers already hold ``self._lock``.
+        Memberships merge with INSERT OR IGNORE so the unique constraints
+        hold; star is only applied where the survivor has none of its own.
+        Notes are also carried over, and when both rows carry a different
+        user note the source note is appended instead of dropped.
+        """
+        self.conn.execute(
+            "INSERT OR IGNORE INTO message_tags (message_id, tag_id) "
+            "SELECT ?, tag_id FROM message_tags WHERE message_id=?", (to_id, from_id))
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_messages (collection_id, message_id, added_at) "
+            "SELECT collection_id, ?, added_at FROM collection_messages WHERE message_id=?",
+            (to_id, from_id))
+        src = self.conn.execute(
+            "SELECT starred, note FROM message_meta WHERE message_id=?",
+            (from_id,)).fetchone()
+        if not src:
+            return
+        now = utc_now_iso()
+        dst = self.conn.execute(
+            "SELECT starred, note FROM message_meta WHERE message_id=?",
+            (to_id,)).fetchone()
+        if dst is None:
+            self.conn.execute(
+                "INSERT INTO message_meta (message_id, starred, note, updated_at) "
+                "VALUES (?,?,?,?)", (to_id, src["starred"], src["note"], now))
+            return
+        if not dst["starred"] and src["starred"]:
+            self.conn.execute(
+                "UPDATE message_meta SET starred=1, updated_at=? WHERE message_id=?",
+                (now, to_id))
+        src_note = (src["note"] or "").strip()
+        dst_note = (dst["note"] or "").strip()
+        if src_note and not dst_note:
+            self.conn.execute(
+                "UPDATE message_meta SET note=?, updated_at=? WHERE message_id=?",
+                (src["note"], now, to_id))
+        elif src_note and dst_note and src_note != dst_note:
+            # Both rows carry a user note. Neither may be dropped silently,
+            # so the source note is appended to the survivor's own note.
+            merged = (dst["note"] or "").rstrip("\r\n") + "\n\n" + src["note"]
+            self.conn.execute(
+                "UPDATE message_meta SET note=?, updated_at=? WHERE message_id=?",
+                (merged, now, to_id))
 
     def partial_messages(self):
         """All messages archived without their attachment payloads."""
@@ -796,6 +936,30 @@ class ArchiveDB:
             clauses.append(
                 "EXISTS (SELECT 1 FROM attachments a "
                 "WHERE a.message_id = m.id)")
+        # Local organization filters (Package 03): starred flag, tags and
+        # manual collections. A tag list that yields no valid id still
+        # constrains to nothing — it must never silently broaden the search
+        # (a deleted tag matches no message, by design).
+        if filters.get("starred"):
+            clauses.append(
+                "EXISTS (SELECT 1 FROM message_meta mm "
+                "WHERE mm.message_id = m.id AND mm.starred = 1)")
+        if filters.get("tag_ids"):
+            ids = [int(t) for t in filters["tag_ids"]
+                   if str(t).strip().lstrip("-").isdigit()]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                clauses.append(
+                    f"m.id IN (SELECT message_id FROM message_tags "
+                    f"WHERE tag_id IN ({marks}))")
+                params.extend(ids)
+            else:
+                clauses.append("0")
+        if filters.get("collection_id"):
+            clauses.append(
+                "m.id IN (SELECT message_id FROM collection_messages "
+                "WHERE collection_id=?)")
+            params.append(int(filters["collection_id"]))
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
@@ -840,7 +1004,9 @@ class ArchiveDB:
                              m.sender_email, m.subject, m.plain_body, m.size,
                              (SELECT COUNT(*) FROM attachments a WHERE a.message_id=m.id) AS att_count,
                              (SELECT GROUP_CONCAT(f.display_name, ', ') FROM message_folders mf
-                              JOIN folders f ON f.id=mf.folder_id WHERE mf.message_id=m.id) AS folders
+                              JOIN folders f ON f.id=mf.folder_id WHERE mf.message_id=m.id) AS folders,
+                             (SELECT mm.starred FROM message_meta mm WHERE mm.message_id=m.id) AS starred,
+                             (SELECT mm.note != '' FROM message_meta mm WHERE mm.message_id=m.id) AS has_note
                       FROM messages m {where} ORDER BY {order} LIMIT ? OFFSET ?"""
             rows = self.conn.execute(sql, params + [page_size, offset]).fetchall()
             results = []
@@ -868,7 +1034,9 @@ class ArchiveDB:
                          m.sender_email, m.subject, m.plain_body, m.size,
                          (SELECT COUNT(*) FROM attachments a WHERE a.message_id=m.id) AS att_count,
                          (SELECT GROUP_CONCAT(f.display_name, ', ') FROM message_folders mf
-                          JOIN folders f ON f.id=mf.folder_id WHERE mf.message_id=m.id) AS folders
+                          JOIN folders f ON f.id=mf.folder_id WHERE mf.message_id=m.id) AS folders,
+                         (SELECT mm.starred FROM message_meta mm WHERE mm.message_id=m.id) AS starred,
+                         (SELECT mm.note != '' FROM message_meta mm WHERE mm.message_id=m.id) AS has_note
                   FROM messages m {where} ORDER BY {order} LIMIT ? OFFSET ?"""
         with self._lock:
             rows = self.conn.execute(sql, params + [page_size, offset]).fetchall()
@@ -895,6 +1063,15 @@ class ArchiveDB:
             msg["attachments"] = [dict(a) for a in self.conn.execute(
                 "SELECT id, filename, filename_safe, size, mime_type, relpath "
                 "FROM attachments WHERE message_id=?", (message_id,)).fetchall()]
+            meta = self.conn.execute(
+                "SELECT starred, note FROM message_meta WHERE message_id=?",
+                (message_id,)).fetchone()
+            msg["starred"] = bool(meta and meta["starred"])
+            msg["note"] = (meta["note"] if meta else "") or ""
+            msg["tags"] = [dict(r) for r in self.conn.execute(
+                "SELECT t.id, t.name, t.color FROM message_tags mt "
+                "JOIN tags t ON t.id=mt.tag_id WHERE mt.message_id=? "
+                "ORDER BY t.name_norm", (message_id,)).fetchall()]
             msg["complete"] = bool(msg.get("complete", 1))
             return msg
 
@@ -937,6 +1114,288 @@ class ArchiveDB:
                 "errors=?, elapsed_seconds=? WHERE id=?",
                 (utc_now_iso(), status, new_messages, deduped, errors, elapsed, log_id))
             self.conn.commit()
+
+    # ------------------------------------------------------ organization api
+    #
+    # Local tags, starred flags, notes, saved searches and manual
+    # collections. Everything is stored per message in this account's own
+    # database; nothing is ever transmitted or synchronized, and no EML or
+    # attachment file is touched by any operation here.
+
+    def _existing_ids(self, message_ids) -> list:
+        """Subset of the given message ids that exist in this archive.
+
+        Lock-free internal helper for use inside already-locked methods.
+        Ids from another account's archive simply do not resolve here.
+        """
+        ids = [int(i) for i in (message_ids or []) if i is not None]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        return [r["id"] for r in self.conn.execute(
+            f"SELECT id FROM messages WHERE id IN ({marks})", ids).fetchall()]
+
+    def list_organization(self) -> dict:
+        """Sidebar data: starred count, tags, collections and saved searches."""
+        with self._lock:
+            starred = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM message_meta WHERE starred=1"
+            ).fetchone()["n"]
+            tags = [dict(r) for r in self.conn.execute(
+                "SELECT t.id, t.name, t.color, "
+                "(SELECT COUNT(*) FROM message_tags mt WHERE mt.tag_id=t.id) AS count "
+                "FROM tags t ORDER BY t.name_norm")]
+            collections = [dict(r) for r in self.conn.execute(
+                "SELECT c.id, c.name, "
+                "(SELECT COUNT(*) FROM collection_messages cm "
+                "WHERE cm.collection_id=c.id) AS count "
+                "FROM collections c ORDER BY c.name_norm")]
+            searches = [dict(r) for r in self.conn.execute(
+                "SELECT id, name, filters, updated_at FROM saved_searches "
+                "ORDER BY name_norm")]
+        return {"starred": starred, "tags": tags, "collections": collections,
+                "searches": searches}
+
+    # ----------------------------------------------------------------- tags
+
+    def create_tag(self, name: str, color: str = "") -> int:
+        """Create a tag; returns its id, or None when the name is empty or
+        a tag with the same normalized name already exists."""
+        norm = normalize_name(name)
+        if not norm:
+            return None
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM tags WHERE name_norm=?",
+                                 (norm,)).fetchone():
+                return None
+            cur = self.conn.execute(
+                "INSERT INTO tags (name, name_norm, color, created_at) "
+                "VALUES (?,?,?,?)",
+                (str(name).strip(), norm, tag_color(color), utc_now_iso()))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def update_tag(self, tag_id: int, name: str, color: str = "") -> bool:
+        """Rename a tag and/or change its color. Deleting happens through
+        delete_tag; associations follow the tag, not its name."""
+        norm = normalize_name(name)
+        if not norm:
+            return False
+        tag_id = int(tag_id)
+        with self._lock:
+            clash = self.conn.execute(
+                "SELECT 1 FROM tags WHERE name_norm=? AND id<>?", (norm, tag_id)
+            ).fetchone()
+            if clash:
+                return False
+            cur = self.conn.execute(
+                "UPDATE tags SET name=?, name_norm=?, color=? WHERE id=?",
+                (str(name).strip(), norm, tag_color(color), tag_id))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def delete_tag(self, tag_id: int) -> bool:
+        """Remove a tag and all its message associations. Messages are never
+        deleted (cascades only touch message_tags)."""
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM tags WHERE id=?", (int(tag_id),))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def set_message_tags(self, message_ids, add_tag_ids, remove_tag_ids) -> int:
+        """Add/remove tags on the given messages. Unknown message ids and
+        unknown tag ids are ignored (they cannot exist in this account).
+        Returns the number of messages actually addressed."""
+        adds = [int(t) for t in (add_tag_ids or [])]
+        rems = [int(t) for t in (remove_tag_ids or [])]
+        if not adds and not rems:
+            return 0
+        with self._lock:
+            ids = self._existing_ids(message_ids)
+            if not ids:
+                return 0
+            tag_ids = sorted(set(adds) | set(rems))
+            marks = ",".join("?" * len(tag_ids))
+            known = {r["id"] for r in self.conn.execute(
+                f"SELECT id FROM tags WHERE id IN ({marks})",
+                tag_ids).fetchall()}
+            for tid in [t for t in adds if t in known]:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO message_tags (message_id, tag_id) "
+                    "VALUES (?,?)", [(mid, tid) for mid in ids])
+            for tid in [t for t in rems if t in known]:
+                self.conn.executemany(
+                    "DELETE FROM message_tags WHERE message_id=? AND tag_id=?",
+                    [(mid, tid) for mid in ids])
+            self.conn.commit()
+            return len(ids)
+
+    # ---------------------------------------------- starred flags and notes
+
+    def set_starred(self, message_ids, starred: bool) -> int:
+        """Star or unstar messages; returns the number addressed. Unstarring
+        keeps an existing note (the meta row is reused, not dropped), and a
+        message that is neither starred nor noted ends up with no row at
+        all — no dead rows are left behind."""
+        with self._lock:
+            ids = self._existing_ids(message_ids)
+            if not ids:
+                return 0
+            now = utc_now_iso()
+            self.conn.executemany(
+                "INSERT INTO message_meta (message_id, starred, note, updated_at) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(message_id) DO UPDATE SET starred=excluded.starred, "
+                "updated_at=excluded.updated_at",
+                [(mid, 1 if starred else 0, "", now) for mid in ids])
+            if not starred:
+                # Unstarring an unstarred message would otherwise create an
+                # empty row; drop those instead of keeping dead metadata.
+                self.conn.executemany(
+                    "DELETE FROM message_meta WHERE message_id=? AND starred=0 "
+                    "AND (note IS NULL OR note='')", [(mid,) for mid in ids])
+            self.conn.commit()
+            return len(ids)
+
+    def set_note(self, message_id: int, text: str) -> bool:
+        """Create, replace or clear the private note of one message. Empty
+        (or whitespace-only) text clears the note; the row stays while the
+        message is still starred."""
+        message_id = int(message_id)
+        body = text if isinstance(text, str) else ""
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM messages WHERE id=?",
+                                 (message_id,)).fetchone() is None:
+                return False
+            if not body.strip():
+                self.conn.execute(
+                    "DELETE FROM message_meta WHERE message_id=? AND starred=0",
+                    (message_id,))
+                self.conn.execute(
+                    "UPDATE message_meta SET note='', updated_at=? WHERE message_id=?",
+                    (utc_now_iso(), message_id))
+            else:
+                self.conn.execute(
+                    "INSERT INTO message_meta (message_id, starred, note, updated_at) "
+                    "VALUES (?,?,?,?) ON CONFLICT(message_id) DO UPDATE "
+                    "SET note=excluded.note, updated_at=excluded.updated_at",
+                    (message_id, 0, body, utc_now_iso()))
+            self.conn.commit()
+            return True
+
+    # ---------------------------------------------------------- collections
+
+    def create_collection(self, name: str) -> int:
+        norm = normalize_name(name)
+        if not norm:
+            return None
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM collections WHERE name_norm=?",
+                                 (norm,)).fetchone():
+                return None
+            cur = self.conn.execute(
+                "INSERT INTO collections (name, name_norm, created_at) VALUES (?,?,?)",
+                (str(name).strip(), norm, utc_now_iso()))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def update_collection(self, collection_id: int, name: str) -> bool:
+        norm = normalize_name(name)
+        if not norm:
+            return False
+        collection_id = int(collection_id)
+        with self._lock:
+            clash = self.conn.execute(
+                "SELECT 1 FROM collections WHERE name_norm=? AND id<>?",
+                (norm, collection_id)).fetchone()
+            if clash:
+                return False
+            cur = self.conn.execute(
+                "UPDATE collections SET name=?, name_norm=? WHERE id=?",
+                (str(name).strip(), norm, collection_id))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def delete_collection(self, collection_id: int) -> bool:
+        """Remove a collection and its memberships; never any message."""
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM collections WHERE id=?",
+                                    (int(collection_id),))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def update_collection_members(self, collection_id: int, add_ids, remove_ids) -> int:
+        """Add/remove messages in one collection. Duplicate membership is
+        prevented by the primary key; a message may live in many collections
+        and its folder memberships are never touched."""
+        collection_id = int(collection_id)
+        adds = [int(i) for i in (add_ids or [])]
+        rems = [int(i) for i in (remove_ids or [])]
+        if not adds and not rems:
+            return 0
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM collections WHERE id=?",
+                                 (collection_id,)).fetchone() is None:
+                return 0
+            ids = set(self._existing_ids(adds + rems))
+            now = utc_now_iso()
+            for mid in [i for i in adds if i in ids]:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO collection_messages "
+                    "(collection_id, message_id, added_at) VALUES (?,?,?)",
+                    (collection_id, mid, now))
+            for mid in [i for i in rems if i in ids]:
+                self.conn.execute(
+                    "DELETE FROM collection_messages WHERE collection_id=? "
+                    "AND message_id=?", (collection_id, mid))
+            self.conn.commit()
+            return len(ids)
+
+    # --------------------------------------------------------- saved searches
+
+    def create_saved_search(self, name: str, filters: dict) -> int:
+        norm = normalize_name(name)
+        if not norm:
+            return None
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM saved_searches WHERE name_norm=?",
+                                 (norm,)).fetchone():
+                return None
+            now = utc_now_iso()
+            cur = self.conn.execute(
+                "INSERT INTO saved_searches (name, name_norm, filters, "
+                "created_at, updated_at) VALUES (?,?,?,?,?)",
+                (str(name).strip(), norm, json.dumps(filters or {}, ensure_ascii=False),
+                 now, now))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def update_saved_search(self, search_id: int, name: str, filters: dict) -> bool:
+        search_id = int(search_id)
+        norm = normalize_name(name)
+        if not norm:
+            return False
+        with self._lock:
+            clash = self.conn.execute(
+                "SELECT 1 FROM saved_searches WHERE name_norm=? AND id<>?",
+                (norm, search_id)).fetchone()
+            if clash:
+                return False
+            cur = self.conn.execute(
+                "UPDATE saved_searches SET name=?, name_norm=?, filters=?, "
+                "updated_at=? WHERE id=?",
+                (str(name).strip(), norm,
+                 json.dumps(filters or {}, ensure_ascii=False),
+                 utc_now_iso(), search_id))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def delete_saved_search(self, search_id: int) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM saved_searches WHERE id=?",
+                                    (int(search_id),))
+            self.conn.commit()
+            return cur.rowcount > 0
 
     # ------------------------------------------------------------- report api
     #

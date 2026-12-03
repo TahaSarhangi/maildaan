@@ -50,6 +50,12 @@ const state = {
   },
   pendingUpdateVersion: null, // version recorded when the installer was started
   analytics: null,            // analytics workspace state (see anState())
+  // Local organization (tags, starred, notes, saved searches, collections).
+  // Per account: reset wholesale on every account switch. `filter` is the
+  // organization filter that combines with the archive filters; `searchOverride`
+  // holds the part of an executed saved search that the archive controls
+  // cannot express (multi-folder, direction, drafts).
+  org: freshOrgState(),
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -188,6 +194,7 @@ function updateTopbar() {
 function goArchive() {
   show("archive");
   loadFolders();
+  loadOrganization();
   loadMessages();
   renderDetailEmpty();
   renderDrillBar();
@@ -208,6 +215,13 @@ function resetArchiveControls() {
   if (panel) panel.classList.add("hidden");
   state.page = 1;
   resetSelection();
+  // An analytics drill-down replaces the filter set entirely, so the
+  // organization filter and any executed saved search are retired too.
+  state.org.filter = null;
+  state.org.searchOverride = null;
+  state.org.activeSearchId = null;
+  renderOrgSidebar();
+  renderOrgFilterBar();
 }
 
 /* ------------------------------------------------------------------ language */
@@ -473,6 +487,9 @@ async function doSwitch(id) {
   // Strict account isolation: no analytics payload of the previous account
   // may survive the switch, not even as stale figures.
   state.analytics = null;
+  // Same for organization data: tags, stars, notes and collections live in
+  // the other account's archive and must never leak across.
+  state.org = freshOrgState();
   renderAccounts();
   if (state.view === "archive") goArchive();
   if (state.view === "sync") renderSyncScreen();
@@ -540,6 +557,9 @@ async function loadFolders() {
   if (folders && folders.error_key) toast(errorResultHtml(folders), "error");
   if (stats && stats.error_key) toast(errorResultHtml(stats), "error");
   const folderList = Array.isArray(folders) ? folders : [];
+  // Kept in state so saved-search references can be validated against the
+  // folders that actually exist in this account's archive.
+  state.folders = folderList;
   const stat = stats && !stats.error_key ? stats : { messages: 0 };
   const allName = t("folders.allEmails", "All Emails");
   const activeId = state.filters.folder_id;
@@ -673,7 +693,8 @@ async function loadMessages() {
   if (!result.rows.length) {
     const stats = await api().getStats();
     const hasFilters = filters.search || filters.party || filters.folder_id ||
-      filters.date_from || filters.date_to ||
+      filters.date_from || filters.date_to || filters.starred ||
+      filters.tag_ids || filters.collection_id ||
       (state.analytics && state.analytics.drill);
     const kind = stats.messages === 0 ? "notSynced"
       : hasFilters ? "noResults" : "emptyFolder";
@@ -692,6 +713,21 @@ async function loadMessages() {
     const att = m.att_count
       ? '<span class="att-badge">' + icon("paperclip") + toDigits(m.att_count) + "</span>"
       : "";
+    // Quick star toggle and a note-exists marker. Both stop propagation so
+    // they never trigger the row's open/click-select behavior.
+    const starred = !!m.starred;
+    const starTitle = t(starred ? "org.unstar" : "org.star",
+      starred ? "Unstar" : "Star");
+    const starBtn =
+      '<button type="button" class="msg-star' + (starred ? " on" : "") +
+      '" data-star="' + m.id + '" title="' + esc(starTitle) +
+      '" aria-label="' + esc(starTitle) + '" aria-pressed="' + starred + '">' +
+      icon("star") + "</button>";
+    const noteBtn = m.has_note
+      ? '<button type="button" class="msg-note-mark on" data-note-open="' + m.id +
+        '" title="' + esc(t("org.hasNote", "Has a note — open to read")) +
+        '" aria-label="' + esc(t("org.note", "Note")) + '">' + icon("note") + "</button>"
+      : "";
     const checked = state.selection.ids.has(m.id);
     html +=
       '<div class="message-row' + (selecting ? " selecting" : "") +
@@ -705,13 +741,26 @@ async function loadMessages() {
       '<div class="msg-sender">' + highlight(sender, query) + "</div>" +
       '<div class="msg-date">' + formatDate(m.date_utc) + "</div>" +
       '<div class="msg-subject">' + highlight(subject, query) + "</div>" +
-      '<div class="msg-meta">' + att + "</div>" +
+      '<div class="msg-meta">' + starBtn + noteBtn + att + "</div>" +
       '<div class="msg-preview">' + highlight(m.preview || m.plain_body || "", query) + "</div>" +
       "</div>";
   }
   list.innerHTML = html;
   list.querySelectorAll(".message-row").forEach((row) => {
     row.addEventListener("click", (e) => onMessageRowClick(e, row));
+  });
+  list.querySelectorAll("[data-star]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleStar([Number(btn.getAttribute("data-star"))],
+        !btn.classList.contains("on"));
+    });
+  });
+  list.querySelectorAll("[data-note-open]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openMessage(Number(btn.getAttribute("data-note-open")));
+    });
   });
   renderSelectionBar();
   renderPagination();
@@ -773,18 +822,39 @@ function renderSelectionBar() {
     return;
   }
   bar.classList.remove("hidden");
+  const ids = () => Array.from(state.selection.ids);
   bar.innerHTML =
     '<span class="sel-count">' + icon("check-square") +
       toDigits(n) + " " + esc(t("list.selected", "selected")) + "</span>" +
     '<button class="btn small" id="btnSelectAll">' + esc(t("list.selectAll", "Select all")) + "</button>" +
     '<button class="btn small" id="btnClearSelection">' +
       esc(t("list.clearSelection", "Clear selection")) + "</button>" +
+    // Local organization bulk actions. Each one works on the selected
+    // message ids of the current scope only (never IMAP, never files).
+    '<button class="btn small" id="btnStarSelected"' + (n ? "" : " disabled") + ' title="' +
+      esc(t("org.star", "Star")) + '">' + icon("star") +
+      esc(t("org.star", "Star")) + "</button>" +
+    '<button class="btn small" id="btnUnstarSelected"' + (n ? "" : " disabled") + ' title="' +
+      esc(t("org.unstar", "Unstar")) + '">' + icon("star") +
+      esc(t("org.unstar", "Unstar")) + "</button>" +
+    '<button class="btn small" id="btnTagSelected"' + (n ? "" : " disabled") + ' title="' +
+      esc(t("org.tags", "Tags")) + '">' + icon("tag") +
+      esc(t("org.tags", "Tags")) + "</button>" +
+    '<button class="btn small" id="btnCollectSelected"' + (n ? "" : " disabled") + ' title="' +
+      esc(t("org.collections", "Collections")) + '">' + icon("bookmark") +
+      esc(t("org.collections", "Collections")) + "</button>" +
     '<button class="btn small btn-danger" id="btnDeleteSelected"' +
       (n ? "" : " disabled") + ">" + icon("trash") +
       esc(t("list.deleteSelected", "Delete selected")) +
       (n ? " (" + toDigits(n) + ")" : "") + "</button>";
   $("btnSelectAll").addEventListener("click", selectAllMessages);
   $("btnClearSelection").addEventListener("click", () => { resetSelection(); loadMessages(); });
+  if (n) {
+    $("btnStarSelected").addEventListener("click", () => toggleStar(ids(), true));
+    $("btnUnstarSelected").addEventListener("click", () => toggleStar(ids(), false));
+    $("btnTagSelected").addEventListener("click", () => openTagPickerModal(ids()));
+    $("btnCollectSelected").addEventListener("click", () => openCollectionPickerModal(ids()));
+  }
   const del = $("btnDeleteSelected");
   if (del && n) del.addEventListener("click", deleteSelectedMessages);
 }
@@ -844,6 +914,7 @@ async function deleteMessagesFromArchive(ids, scopedToFolder) {
           markAnalyticsStale();
           if (state.view === "archive") {
             loadFolders();
+            loadOrganization();   // starred/collected/tagged counts change too
             loadMessages();
             renderDetailEmpty();
           }
@@ -878,7 +949,20 @@ function currentFilters() {
       if (filters[k] === null || filters[k] === "") delete filters[k];
     });
     Object.assign(filters, drill.filters);
+    return filters;
   }
+  // Local organization filters combine with the archive filters (AND). They
+  // never apply inside an analytics drill scope, and the drill never applies
+  // while an organization filter is active — the two take over the list in
+  // turn, each stated by its own chip bar.
+  const org = state.org.filter;
+  if (org) {
+    if (org.type === "starred") filters.starred = true;
+    else if (org.type === "tag" && org.ids && org.ids.length) filters.tag_ids = org.ids.slice();
+    else if (org.type === "collection") filters.collection_id = org.id;
+  }
+  if (state.org.searchOverride && state.org.searchOverride.filters)
+    Object.assign(filters, state.org.searchOverride.filters);
   return filters;
 }
 
@@ -966,8 +1050,49 @@ async function openMessage(id) {
   $("detailEmpty").classList.add("hidden");
   const content = $("detailContent");
   content.classList.remove("hidden");
+  const isStarred = !!m.starred;
+  const starLabel = t(isStarred ? "org.unstar" : "org.star", isStarred ? "Unstar" : "Star");
+  // Tag chips for this message, each removable in place, plus the add-tag
+  // affordance. Color is never the only cue: the name always renders next
+  // to the dot.
+  const tagRow =
+    '<div class="detail-tags" dir="auto">' +
+      (m.tags || []).map((tg) =>
+        '<span class="tag-chip" title="' + esc(tg.name) + '">' +
+          '<span class="tag-dot" data-color="' + esc(tg.color || "gray") + '"></span>' +
+          '<span class="tag-chip-name">' + esc(tg.name) + "</span>" +
+          '<button type="button" class="tag-chip-x" data-tag-remove="' + tg.id +
+            '" title="' + esc(t("common.remove", "Remove")) +
+            '" aria-label="' + esc(t("org.removeTag", "Remove tag")) + '">' + icon("x") +
+          "</button></span>").join("") +
+      '<button type="button" class="btn small tag-chip-add" id="btnAddTag" title="' +
+        esc(t("org.addTag", "Add tag")) + '">' + icon("plus") +
+        esc(t("org.addTag", "Add tag")) + "</button>" +
+    "</div>";
+  // Private plain-text note: rendered escaped with preserved line breaks,
+  // never rich text. The card is always present so a note can be started
+  // from the detail view at any time.
+  const noteBody = (m.note || "").trim()
+    ? '<div class="note-text">' + esc(m.note) + "</div>"
+    : '<div class="note-empty">' +
+        esc(t("org.noteEmpty", "No note yet — click Edit to add a private note.")) + "</div>";
+  const noteCard =
+    '<div class="note-card" dir="auto">' +
+      '<div class="note-head">' + icon("note") +
+        "<span>" + esc(t("org.note", "Note")) + "</span>" +
+        '<span class="note-actions">' +
+          '<button type="button" class="btn small" id="btnEditNote">' +
+            esc(t("common.edit", "Edit")) + "</button>" +
+          ((m.note || "").trim()
+            ? '<button type="button" class="btn small btn-danger" id="btnDeleteNote">' +
+                esc(t("common.delete", "Delete")) + "</button>"
+            : "") +
+        "</span></div>" + noteBody + "</div>";
   let actionsHtml =
     '<div class="detail-actions">' +
+    '<button class="btn small detail-star' + (isStarred ? " on" : "") + '" id="btnStar" title="' +
+      esc(starLabel) + '" aria-pressed="' + isStarred + '">' + icon("star") +
+      esc(starLabel) + "</button>" +
     '<button class="btn btn-primary small" id="btnSaveEml">' + icon("file") +
       esc(t("viewer.saveEml", "Save original message (.eml)")) + "</button>" +
     '<button class="btn small" id="btnExportPdf">' + icon("file") +
@@ -992,7 +1117,7 @@ async function openMessage(id) {
     '<div class="detail-card">' +
     actionsHtml +
     '<h2 class="detail-subject" dir="auto">' + esc(subject) + "</h2>" +
-    '<dl class="detail-meta">' + meta + "</dl>" + bodyHtml + attHtml +
+    '<dl class="detail-meta">' + meta + "</dl>" + tagRow + noteCard + bodyHtml + attHtml +
     "</div>";
   content.querySelectorAll("[data-att]").forEach((btn) => {
     btn.addEventListener("click", () => saveAttachment(id, Number(btn.getAttribute("data-att"))));
@@ -1012,6 +1137,36 @@ async function openMessage(id) {
   const delBtn = $("btnDeleteMessage");
   if (delBtn) delBtn.addEventListener("click", () =>
     deleteMessagesFromArchive([id], !!state.filters.folder_id));
+  const starBtn = $("btnStar");
+  if (starBtn) starBtn.addEventListener("click", () => toggleStar([id], !isStarred));
+  const addTag = $("btnAddTag");
+  if (addTag) addTag.addEventListener("click", () => openTagPickerModal([id]));
+  content.querySelectorAll("[data-tag-remove]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = Number(btn.getAttribute("data-tag-remove"));
+      const res = await api().tagMessages(JSON.stringify([id]), "[]", JSON.stringify([tid]));
+      if (res && res.error_key) { reportError(res, { toast: true }); return; }
+      await afterOrgChange();
+      if (state.openMessageId === id) openMessage(id);
+    });
+  });
+  const editNote = $("btnEditNote");
+  if (editNote) editNote.addEventListener("click", () => openNoteModal(id, m.note || ""));
+  const delNote = $("btnDeleteNote");
+  if (delNote) delNote.addEventListener("click", () => {
+    showModal(t("org.note", "Note"),
+      esc(t("org.noteDeleteConfirm", "Delete this note? The message itself is not affected.")), [
+        { label: t("common.cancel", "Cancel"), primary: true },
+        {
+          label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+            const res = await api().saveNote(id, "");
+            if (res && res.error_key) { reportError(res); return; }
+            await afterOrgChange();
+            if (state.openMessageId === id) openMessage(id);
+          }
+        }
+      ]);
+  });
 }
 
 function sanitizeHtml(html) {
@@ -1478,6 +1633,866 @@ function restartSyncAfterTrust(accountId) {
     t("sync.title", "Synchronization"),
     esc(t("config.password", "Password")) + " — <b>" + esc(account.email) + "</b>",
     (pw) => startSync(account.id, pw, state.attachMode !== "without"));
+}
+
+/* ------------------------------------------------- local organization */
+
+// Mirrors storage.NOTE_MAX: the backend rejects longer notes, and the field
+// caps the input so the user never types past the limit silently.
+const NOTE_MAX_CHARS = 8000;
+
+function freshOrgState() {
+  return {
+    starred: 0,
+    tags: [],           // [{id, name, color, count}]
+    collections: [],    // [{id, name, count}]
+    searches: [],       // [{id, name, filters, updated_at}]
+    collapsed: {},      // sidebar group collapse state, in-session only
+    activeSearchId: null, // saved search whose filters are currently loaded
+    searchOverride: null, // {filters} — saved-search parts the controls can't show
+    filter: null,       // {type:"starred"} | {type:"tag",ids:[..]} | {type:"collection",id}
+  };
+}
+
+// Sidebar data for the active account: starred count, tags and collections
+// with per-item message counts, and saved searches. Re-fetched after every
+// organization change so counts stay exact.
+async function loadOrganization() {
+  const data = await api().listOrganization();
+  if (!data || data.error_key) {
+    if (data && data.error_key && state.view === "archive")
+      toast(errorResultHtml(data), "error");
+    return;
+  }
+  state.org.starred = data.starred || 0;
+  state.org.tags = data.tags || [];
+  state.org.collections = data.collections || [];
+  state.org.searches = data.searches || [];
+  renderOrgSidebar();
+  renderOrgFilterBar();
+}
+
+function tagName(id) {
+  const tg = state.org.tags.find((x) => x.id === id);
+  return tg ? tg.name : null;
+}
+function collectionName(id) {
+  const c = state.org.collections.find((x) => x.id === id);
+  return c ? c.name : null;
+}
+
+function renderOrgSidebar() {
+  const list = $("orgList");
+  if (!list) return;
+  const f = state.org.filter || {};
+  const activeSearch = state.org.activeSearchId != null
+    && state.org.searches.find((s) => s.id === state.org.activeSearchId);
+  let html = "";
+  // Starred: the dedicated view of starred messages.
+  html +=
+    '<li class="org-item' + (f.type === "starred" ? " active" : "") +
+    '" data-org-starred="1" title="' + esc(t("org.starredTitle", "Starred messages")) + '">' +
+      icon("star") +
+      '<span class="org-name">' + esc(t("org.starred", "Starred")) + "</span>" +
+      '<span class="org-count">' + toDigits(state.org.starred || 0) + "</span></li>";
+  // Collapsible groups: tags, collections, saved searches. Each head shows
+  // its item count; a group with a create affordance carries a plus button.
+  const group = (key, label, count, body, create) => {
+    const collapsed = !!state.org.collapsed[key];
+    return "<li>" +
+      '<div class="org-group">' +
+        '<button type="button" class="org-group-head" data-group="' + key +
+          '" data-collapsed="' + (collapsed ? 1 : 0) +
+          '" aria-expanded="' + (!collapsed) + '">' +
+          icon("chevron") +
+          '<span class="org-group-name">' + esc(label) + "</span>" +
+          '<span class="org-count">' + toDigits(count) + "</span>" +
+        "</button>" +
+        (create ? '<button type="button" class="org-group-add" data-group-add="' + key +
+          '" title="' + esc(t("org.create" + (key === "tags" ? "Tag" : "Collection"),
+            key === "tags" ? "New tag" : "New collection")) +
+          '" aria-label="' + esc(t("common.create", "Create")) + '">' + icon("plus") + "</button>" : "") +
+      "</div>" +
+      '<ul class="org-group-body"' + (collapsed ? ' style="display:none"' : "") + ">" +
+      body + "</ul></li>";
+  };
+  // Tags
+  let tagsBody = "";
+  for (const tg of state.org.tags) {
+    const active = f.type === "tag" && f.ids && f.ids.indexOf(tg.id) >= 0;
+    tagsBody +=
+      '<li class="org-item' + (active ? " active" : "") + '" data-org-tag="' + tg.id +
+      '" title="' + esc(tg.name) + '">' +
+        '<span class="tag-dot" data-color="' + esc(tg.color || "gray") + '"></span>' +
+        '<span class="org-name">' + esc(tg.name) + "</span>" +
+        '<span class="org-count">' + toDigits(tg.count || 0) + "</span>" +
+        '<button type="button" class="org-edit" data-tag-edit="' + tg.id +
+          '" title="' + esc(t("common.edit", "Edit")) +
+          '" aria-label="' + esc(t("org.editTag", "Edit tag")) + '">' + icon("edit") + "</button>" +
+      "</li>";
+  }
+  if (!state.org.tags.length)
+    tagsBody += '<li class="org-empty">' +
+      esc(t("org.noTags", "No tags yet.")) + "</li>";
+  html += group("tags", t("org.tags", "Tags"), state.org.tags.length, tagsBody, true);
+  // Collections
+  let colsBody = "";
+  for (const c of state.org.collections) {
+    const active = f.type === "collection" && f.id === c.id;
+    colsBody +=
+      '<li class="org-item' + (active ? " active" : "") + '" data-org-collection="' + c.id +
+      '" title="' + esc(c.name) + '">' +
+        icon("bookmark") +
+        '<span class="org-name">' + esc(c.name) + "</span>" +
+        '<span class="org-count">' + toDigits(c.count || 0) + "</span>" +
+        '<button type="button" class="org-edit" data-collection-edit="' + c.id +
+          '" title="' + esc(t("common.edit", "Edit")) +
+          '" aria-label="' + esc(t("org.editCollection", "Edit collection")) + '">' + icon("edit") + "</button>" +
+      "</li>";
+  }
+  if (!state.org.collections.length)
+    colsBody += '<li class="org-empty">' +
+      esc(t("org.noCollections", "No collections yet.")) + "</li>";
+  html += group("collections", t("org.collections", "Collections"),
+    state.org.collections.length, colsBody, true);
+  // Saved searches
+  let srchBody = "";
+  for (const s of state.org.searches) {
+    const active = activeSearch && activeSearch.id === s.id;
+    srchBody +=
+      '<li class="org-item' + (active ? " active" : "") + '" data-org-search="' + s.id +
+      '" title="' + esc(s.name) + '">' +
+        icon("search") +
+        '<span class="org-name">' + esc(s.name) + "</span>" +
+        '<button type="button" class="org-edit" data-search-edit="' + s.id +
+          '" title="' + esc(t("common.edit", "Edit")) +
+          '" aria-label="' + esc(t("org.editSearch", "Edit saved search")) + '">' + icon("edit") + "</button>" +
+      "</li>";
+  }
+  if (!state.org.searches.length)
+    srchBody += '<li class="org-empty">' +
+      esc(t("org.noSearches", "No saved searches yet.")) + "</li>";
+  html += group("searches", t("org.savedSearches", "Saved searches"),
+    state.org.searches.length, srchBody, false);
+  list.innerHTML = html;
+  bindOrgSidebar();
+}
+
+function bindOrgSidebar() {
+  const list = $("orgList");
+  if (!list) return;
+  list.querySelectorAll(".org-group-head").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-group");
+      state.org.collapsed[key] = !state.org.collapsed[key];
+      renderOrgSidebar();
+    });
+  });
+  list.querySelectorAll("[data-group-add]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.getAttribute("data-group-add");
+      if (key === "tags") openTagEditModal(null);
+      else if (key === "collections") openCollectionEditModal(null);
+    });
+  });
+  const starredItem = list.querySelector("[data-org-starred]");
+  if (starredItem) starredItem.addEventListener("click",
+    () => toggleOrgFilter({ type: "starred" }));
+  list.querySelectorAll("[data-org-tag]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-tag-edit]")) return;
+      toggleOrgFilter({ type: "tag", id: Number(el.getAttribute("data-org-tag")) });
+    });
+  });
+  list.querySelectorAll("[data-tag-edit]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTagEditModal(Number(btn.getAttribute("data-tag-edit")));
+    });
+  });
+  list.querySelectorAll("[data-org-collection]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-collection-edit]")) return;
+      toggleOrgFilter({ type: "collection", id: Number(el.getAttribute("data-org-collection")) });
+    });
+  });
+  list.querySelectorAll("[data-collection-edit]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openCollectionEditModal(Number(btn.getAttribute("data-collection-edit")));
+    });
+  });
+  list.querySelectorAll("[data-org-search]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-search-edit]")) return;
+      const s = state.org.searches.find((x) => x.id === Number(el.getAttribute("data-org-search")));
+      if (s) executeSavedSearch(s);
+    });
+  });
+  list.querySelectorAll("[data-search-edit]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const s = state.org.searches.find((x) => x.id === Number(btn.getAttribute("data-search-edit")));
+      if (s) openSearchEditModal(s);
+    });
+  });
+}
+
+/* The organization filter is a set of removable chips above the message
+   list, never a hidden panel state. Removing a chip removes exactly that
+   one constraint. */
+function renderOrgFilterBar() {
+  const bar = $("orgFilterBar");
+  if (!bar) return;
+  const f = state.org.filter;
+  const activeSearch = state.org.activeSearchId != null
+    && state.org.searches.find((s) => s.id === state.org.activeSearchId);
+  if (!f && !activeSearch) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  const chip = (key, label, title) =>
+    '<span class="org-chip" title="' + esc(title || label) + '">' +
+      '<span class="org-chip-name">' + esc(label) + "</span>" +
+      '<button type="button" class="org-chip-x" data-chip="' + key + '" title="' +
+        esc(t("common.remove", "Remove")) +
+        '" aria-label="' + esc(t("common.remove", "Remove")) + '">' + icon("x") +
+      "</button></span>";
+  let html = '<span class="org-filter-label">' + icon("tag") +
+    esc(t("org.filtering", "Organizing")) + "</span>";
+  if (activeSearch)
+    html += chip("search", activeSearch.name,
+      t("org.activeSearch", "Saved search") + ": " + activeSearch.name);
+  if (f && f.type === "starred")
+    html += chip("starred", t("org.starred", "Starred"), t("org.starredTitle", "Starred messages"));
+  if (f && f.type === "tag") {
+    for (const id of f.ids) {
+      const name = tagName(id);
+      html += chip("tag:" + id, name || t("org.deletedTag", "Deleted tag"),
+        (name || t("org.deletedTag", "Deleted tag")) +
+          " — " + t("org.tagFilter", "Tag filter"));
+    }
+  }
+  if (f && f.type === "collection") {
+    const name = collectionName(f.id);
+    html += chip("collection:" + f.id, name || t("org.deletedCollection", "Deleted collection"),
+      (name || t("org.deletedCollection", "Deleted collection")));
+  }
+  html += '<button type="button" class="btn small" id="orgClearFilters">' +
+    esc(t("filters.clear", "Clear")) + "</button>";
+  bar.innerHTML = html;
+  bar.querySelectorAll("[data-chip]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-chip");
+      if (key === "starred") toggleOrgFilter({ type: "starred" });
+      else if (key.indexOf("tag:") === 0)
+        toggleOrgFilter({ type: "tag", id: Number(key.slice(4)) });
+      else if (key.indexOf("collection:") === 0)
+        toggleOrgFilter({ type: "collection", id: Number(key.slice(11)) });
+      else if (key === "search") clearActiveSearch();
+    });
+  });
+  const clear = $("orgClearFilters");
+  if (clear) clear.addEventListener("click", clearOrgFilter);
+}
+
+function clearActiveSearch() {
+  state.org.activeSearchId = null;
+  state.org.searchOverride = null;
+  state.page = 1;
+  resetSelection();
+  renderOrgSidebar();
+  renderOrgFilterBar();
+  loadMessages();
+}
+
+function clearOrgFilter() {
+  state.org.filter = null;
+  state.org.activeSearchId = null;
+  state.org.searchOverride = null;
+  state.page = 1;
+  resetSelection();
+  renderOrgSidebar();
+  renderOrgFilterBar();
+  loadMessages();
+}
+
+// Toggle one organization constraint: starred, one tag (tags accumulate,
+// OR within the set), or a collection. Each re-renders the sidebar, the
+// chip bar and the message list.
+function toggleOrgFilter(candidate) {
+  const f = state.org.filter;
+  let next = null;
+  if (candidate.type === "starred")
+    next = (f && f.type === "starred") ? null : { type: "starred" };
+  else if (candidate.type === "tag") {
+    const ids = (f && f.type === "tag") ? f.ids.slice() : [];
+    const i = ids.indexOf(candidate.id);
+    if (i >= 0) ids.splice(i, 1);
+    else ids.push(candidate.id);
+    next = ids.length ? { type: "tag", ids } : null;
+  } else if (candidate.type === "collection")
+    next = (f && f.type === "collection" && f.id === candidate.id)
+      ? null : { type: "collection", id: candidate.id };
+  state.org.filter = next;
+  state.page = 1;
+  resetSelection();
+  renderOrgSidebar();
+  renderOrgFilterBar();
+  loadMessages();
+}
+
+/* Common tail of every organization mutation: refresh sidebar counts and
+   the message list. */
+async function afterOrgChange() {
+  await loadOrganization();
+  if (state.view === "archive") loadMessages();
+}
+
+/* Star/unstar. The list row and detail toolbar toggles pass the desired
+   state; the selection bar passes it for the whole selection. */
+async function toggleStar(ids, starred) {
+  if (!ids || !ids.length) return;
+  const res = await api().setStarred(JSON.stringify(ids), !!starred);
+  if (res && res.error_key) { reportError(res, { toast: true }); return; }
+  await afterOrgChange();
+  // Refresh the open detail too, so its star and note stay in sync.
+  if (state.openMessageId != null && ids.indexOf(state.openMessageId) >= 0)
+    openMessage(state.openMessageId);
+  // A quick toggle of one message stays quiet; a bulk change is reported.
+  if (ids.length > 1)
+    toast(esc(t("org.starApplied", "{n} message(s) updated."))
+      .replace("{n}", "<b>" + toDigits((res && res.applied) || ids.length) + "</b>"), "success");
+}
+
+/* ----------------------------------------------------------------- tags */
+
+const TAG_COLOR_ORDER = ["gray", "red", "orange", "amber", "green", "teal", "blue", "purple"];
+
+// Create or edit a tag: name plus a restrained color palette. Deleting a
+// tag only ever removes the tag and its associations, never any message.
+function openTagEditModal(tagId) {
+  const tg = tagId != null ? state.org.tags.find((x) => x.id === tagId) : null;
+  const palette = TAG_COLOR_ORDER.map((c) =>
+    '<button type="button" class="tag-dot-btn" data-color="' + c +
+      '" aria-pressed="' + (((tg && tg.color) || "gray") === c) +
+      '" title="' + esc(t("org.color." + c, c)) +
+      '" aria-label="' + esc(t("org.color." + c, c)) + '"></button>').join("");
+  showModal(
+    t(tg ? "org.editTag" : "org.newTag", tg ? "Edit tag" : "New tag"),
+    '<label class="org-modal-label" for="tagName">' + esc(t("org.name", "Name")) + "</label>" +
+    '<input type="text" id="tagName" class="org-modal-input" maxlength="60" value="' +
+      esc(tg ? tg.name : "") + '" placeholder="' +
+      esc(t("org.tagNamePlaceholder", "e.g. Work")) + '">' +
+    '<label class="org-modal-label">' + esc(t("org.color", "Color")) + "</label>" +
+    '<div id="tagPalette" class="org-palette">' + palette + "</div>" +
+    '<div class="err-detail hidden" id="orgNameError"></div>',
+    [].concat(
+      [{ label: t("common.cancel", "Cancel"), primary: true }],
+      tg ? [{ label: t("common.delete", "Delete"), danger: true, onClick: () =>
+        confirmDeleteTag(tagId) }] : [],
+      [{ label: t("common.save", "Save"), keepOpen: true, onClick: async () => {
+        const name = $("tagName").value.trim();
+        const colorBtn = $("tagPalette").querySelector('[aria-pressed="true"]');
+        const color = colorBtn ? colorBtn.getAttribute("data-color") : "gray";
+        if (!name) { showOrgNameError("org.nameRequired"); return; }
+        const res = tg != null
+          ? await api().updateTag(tagId, name, color)
+          : await api().saveTag(name, color);
+        if (res && res.error_key) { showOrgNameError(res.error_key); return; }
+        hideModal();
+        await afterOrgChange();
+      } }]
+    )
+  );
+  $("tagPalette").querySelectorAll("[data-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("tagPalette").querySelectorAll("[data-color]").forEach((b) =>
+        b.setAttribute("aria-pressed", "false"));
+      btn.setAttribute("aria-pressed", "true");
+    });
+  });
+  const field = $("tagName");
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+function showOrgNameError(key) {
+  const box = $("orgNameError");
+  if (!box) return;
+  box.textContent = key === "org.nameRequired"
+    ? t("org.nameRequired", "Please enter a name.")
+    : t("org.nameEmptyOrTaken", "This name is empty or already used.");
+  box.classList.remove("hidden");
+}
+
+function confirmDeleteTag(tagId) {
+  const tg = state.org.tags.find((x) => x.id === tagId);
+  showModal(
+    t("org.deleteTag", "Delete tag"),
+    esc(t("org.deleteTagConfirm",
+        "Delete this tag? The tag is removed from all messages; no message is deleted."))
+      .replace("{name}", "<b>" + esc(tg ? tg.name : "") + "</b>"),
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      {
+        label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+          const res = await api().deleteTag(tagId);
+          if (res && res.error_key) { reportError(res); return; }
+          // A filter on the deleted tag now matches nothing; drop it so the
+          // list never silently empties behind a stale constraint the chip
+          // bar can no longer name.
+          if (state.org.filter && state.org.filter.type === "tag") {
+            state.org.filter.ids = state.org.filter.ids.filter((x) => x !== tagId);
+            if (!state.org.filter.ids.length) state.org.filter = null;
+          }
+          await afterOrgChange();
+        }
+      }
+    ]
+  );
+}
+
+// Tag picker for one message or a selection: check tags to add, check tags
+// to remove, one apply per direction. New tags can be created inline.
+function openTagPickerModal(messageIds) {
+  if (!messageIds || !messageIds.length) return;
+  showModal(
+    t("org.tags", "Tags"),
+    '<label class="org-modal-label" for="newTagName">' +
+      esc(t("org.newTagName", "New tag")) + "</label>" +
+    '<div class="org-inline-create">' +
+      '<input type="text" id="newTagName" class="org-modal-input" maxlength="60" placeholder="' +
+        esc(t("org.tagNamePlaceholder", "e.g. Work")) + '">' +
+      '<button type="button" class="btn small" id="btnInlineNewTag">' +
+        esc(t("common.create", "Create")) + "</button>" +
+    "</div>" +
+    '<label class="org-modal-label">' +
+      esc(t("org.pickTags", "Tags (check to add, then Apply)")) + "</label>" +
+    '<ul class="org-check-list" id="tagPickList">' + tagPickListHtml() + "</ul>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      {
+        label: t("org.removeSelected", "Remove selected"), danger: true, onClick: async () => {
+          const ids = checkedTagIds();
+          if (!ids.length) { infoModal(t("org.tags", "Tags"), t("org.noneChecked", "No tag checked.")); return; }
+          const res = await api().tagMessages(JSON.stringify(messageIds), "[]", JSON.stringify(ids));
+          if (res && res.error_key) { reportError(res); return; }
+          hideModal();
+          await afterTagPickerApply(messageIds);
+        }
+      },
+      {
+        label: t("org.applySelected", "Apply selected"), keepOpen: false, onClick: async () => {
+          const ids = checkedTagIds();
+          if (!ids.length) { infoModal(t("org.tags", "Tags"), t("org.noneChecked", "No tag checked.")); return; }
+          const res = await api().tagMessages(JSON.stringify(messageIds), JSON.stringify(ids), "[]");
+          if (res && res.error_key) { reportError(res); return; }
+          hideModal();
+          await afterTagPickerApply(messageIds);
+        }
+      }
+    ]
+  );
+  const createBtn = $("btnInlineNewTag");
+  if (createBtn) createBtn.addEventListener("click", async () => {
+    const name = $("newTagName").value.trim();
+    if (!name) return;
+    const res = await api().saveTag(name, "gray");
+    if (res && res.error_key) { reportError(res, { toast: true }); return; }
+    await loadOrganization();
+    $("newTagName").value = "";
+    $("tagPickList").innerHTML = tagPickListHtml();
+  });
+}
+
+function tagPickListHtml() {
+  if (!state.org.tags.length)
+    return '<li class="org-empty">' +
+      esc(t("org.noTagsCreate", "No tags yet — create one above.")) + "</li>";
+  return state.org.tags.map((tg) =>
+    '<li><label><input type="checkbox" data-pick-tag="' + tg.id + '">' +
+      '<span class="tag-dot" data-color="' + esc(tg.color || "gray") + '"></span>' +
+      '<span class="org-name">' + esc(tg.name) + "</span>" +
+      '<span class="org-count">' + toDigits(tg.count || 0) + "</span></label></li>").join("");
+}
+
+function checkedTagIds() {
+  return Array.from(document.querySelectorAll("[data-pick-tag]:checked"))
+    .map((cb) => Number(cb.getAttribute("data-pick-tag")));
+}
+
+async function afterTagPickerApply(messageIds) {
+  await afterOrgChange();
+  if (state.openMessageId != null && messageIds.indexOf(state.openMessageId) >= 0)
+    openMessage(state.openMessageId);
+}
+
+/* ------------------------------------------------------------ collections */
+
+function openCollectionEditModal(collectionId) {
+  const c = collectionId != null
+    ? state.org.collections.find((x) => x.id === collectionId) : null;
+  showModal(
+    t(c ? "org.editCollection" : "org.newCollection", c ? "Edit collection" : "New collection"),
+    '<label class="org-modal-label" for="collectionName">' + esc(t("org.name", "Name")) + "</label>" +
+    '<input type="text" id="collectionName" class="org-modal-input" maxlength="60" value="' +
+      esc(c ? c.name : "") + '" placeholder="' +
+      esc(t("org.collectionNamePlaceholder", "e.g. Project Apollo")) + '">' +
+    '<div class="err-detail hidden" id="orgNameError"></div>',
+    [].concat(
+      [{ label: t("common.cancel", "Cancel"), primary: true }],
+      c ? [{ label: t("common.delete", "Delete"), danger: true, onClick: () =>
+        confirmDeleteCollection(collectionId) }] : [],
+      [{ label: t("common.save", "Save"), keepOpen: true, onClick: async () => {
+        const name = $("collectionName").value.trim();
+        if (!name) { showOrgNameError("org.nameRequired"); return; }
+        const res = c != null
+          ? await api().updateCollection(collectionId, name)
+          : await api().saveCollection(name);
+        if (res && res.error_key) { showOrgNameError(res.error_key); return; }
+        hideModal();
+        await afterOrgChange();
+      } }]
+    )
+  );
+  const field = $("collectionName");
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+function confirmDeleteCollection(collectionId) {
+  const c = state.org.collections.find((x) => x.id === collectionId);
+  showModal(
+    t("org.deleteCollection", "Delete collection"),
+    esc(t("org.deleteCollectionConfirm",
+        "Delete this collection? Its members stay in the archive and in their folders; only the grouping is removed."))
+      .replace("{name}", "<b>" + esc(c ? c.name : "") + "</b>"),
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      {
+        label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+          const res = await api().deleteCollection(collectionId);
+          if (res && res.error_key) { reportError(res); return; }
+          if (state.org.filter && state.org.filter.type === "collection" &&
+              state.org.filter.id === collectionId) {
+            state.org.filter = null;
+          }
+          await afterOrgChange();
+        }
+      }
+    ]
+  );
+}
+
+// Collection picker for one message or a selection: check collections to
+// add to or remove from. A message may live in any number of collections.
+function openCollectionPickerModal(messageIds) {
+  if (!messageIds || !messageIds.length) return;
+  showModal(
+    t("org.collections", "Collections"),
+    '<label class="org-modal-label" for="newCollectionName">' +
+      esc(t("org.newCollection", "New collection")) + "</label>" +
+    '<div class="org-inline-create">' +
+      '<input type="text" id="newCollectionName" class="org-modal-input" maxlength="60" placeholder="' +
+        esc(t("org.collectionNamePlaceholder", "e.g. Project Apollo")) + '">' +
+      '<button type="button" class="btn small" id="btnInlineNewCollection">' +
+        esc(t("common.create", "Create")) + "</button>" +
+    "</div>" +
+    '<label class="org-modal-label">' +
+      esc(t("org.pickCollections", "Collections (check, then Add or Remove)")) + "</label>" +
+    '<ul class="org-check-list" id="collectionPickList">' + collectionPickListHtml() + "</ul>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      {
+        label: t("org.removeSelected", "Remove selected"), danger: true, onClick: async () => {
+          const ids = checkedCollectionIds();
+          if (!ids.length) { infoModal(t("org.collections", "Collections"), t("org.noneChecked", "Nothing checked.")); return; }
+          await applyCollectionMembership(messageIds, [], ids);
+        }
+      },
+      {
+        label: t("org.addSelected", "Add selected"), onClick: async () => {
+          const ids = checkedCollectionIds();
+          if (!ids.length) { infoModal(t("org.collections", "Collections"), t("org.noneChecked", "Nothing checked.")); return; }
+          await applyCollectionMembership(messageIds, ids, []);
+        }
+      }
+    ]
+  );
+  const createBtn = $("btnInlineNewCollection");
+  if (createBtn) createBtn.addEventListener("click", async () => {
+    const name = $("newCollectionName").value.trim();
+    if (!name) return;
+    const res = await api().saveCollection(name);
+    if (res && res.error_key) { reportError(res, { toast: true }); return; }
+    await loadOrganization();
+    $("newCollectionName").value = "";
+    $("collectionPickList").innerHTML = collectionPickListHtml();
+  });
+}
+
+function collectionPickListHtml() {
+  if (!state.org.collections.length)
+    return '<li class="org-empty">' +
+      esc(t("org.noCollectionsCreate", "No collections yet — create one above.")) + "</li>";
+  return state.org.collections.map((c) =>
+    '<li><label><input type="checkbox" data-pick-collection="' + c.id + '">' +
+      icon("bookmark") +
+      '<span class="org-name">' + esc(c.name) + "</span>" +
+      '<span class="org-count">' + toDigits(c.count || 0) + "</span></label></li>").join("");
+}
+
+function checkedCollectionIds() {
+  return Array.from(document.querySelectorAll("[data-pick-collection]:checked"))
+    .map((cb) => Number(cb.getAttribute("data-pick-collection")));
+}
+
+async function applyCollectionMembership(messageIds, addIds, removeIds) {
+  hideModal();
+  for (const cid of addIds) {
+    const res = await api().updateCollectionMembers(String(cid),
+      JSON.stringify(messageIds), "[]");
+    if (res && res.error_key) { reportError(res); return; }
+  }
+  for (const cid of removeIds) {
+    const res = await api().updateCollectionMembers(String(cid),
+      "[]", JSON.stringify(messageIds));
+    if (res && res.error_key) { reportError(res); return; }
+  }
+  await afterOrgChange();
+  if (state.openMessageId != null && messageIds.indexOf(state.openMessageId) >= 0)
+    openMessage(state.openMessageId);
+}
+
+/* ----------------------------------------------------------------- notes */
+
+// Plain-text only: a textarea never produces rich text. The text is stored
+// raw and rendered escaped everywhere, with line breaks preserved.
+function openNoteModal(messageId, current) {
+  showModal(
+    t("org.note", "Note"),
+    '<label class="org-modal-label" for="noteArea">' +
+      esc(t("org.noteLabel", "Private note (plain text, not synchronized)")) + "</label>" +
+    '<textarea id="noteArea" class="note-input" rows="7" maxlength="' + NOTE_MAX_CHARS +
+      '" placeholder="' + esc(t("org.notePlaceholder", "Write a private note…")) +
+      '" dir="auto"></textarea>' +
+    '<div class="org-modal-label" id="noteCounter"></div>',
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      { label: t("common.save", "Save"), keepOpen: true, onClick: async () => {
+        const text = $("noteArea").value;
+        const res = await api().saveNote(messageId, text);
+        if (res && res.error_key) { reportError(res); return; }
+        hideModal();
+        await afterOrgChange();
+        if (state.openMessageId === messageId) openMessage(messageId);
+      } }
+    ]
+  );
+  const area = $("noteArea");
+  area.value = current || "";
+  const counter = $("noteCounter");
+  const update = () => {
+    counter.textContent = toDigits(area.value.length) + " / " + toDigits(NOTE_MAX_CHARS);
+  };
+  area.addEventListener("input", update);
+  update();
+  area.focus();
+  area.setSelectionRange(area.value.length, area.value.length);
+}
+
+/* -------------------------------------------------------- saved searches */
+
+function openSaveSearchModal() {
+  const active = state.org.activeSearchId != null
+    ? state.org.searches.find((s) => s.id === state.org.activeSearchId) : null;
+  const scopeHint = t("org.saveSearchHint",
+    "The current search, filters and organization view are saved together.");
+  showModal(
+    t("org.saveSearchTitle", "Save search"),
+    '<p class="form-subtitle">' + esc(scopeHint) + "</p>" +
+    '<label class="org-modal-label" for="searchName">' + esc(t("org.name", "Name")) + "</label>" +
+    '<input type="text" id="searchName" class="org-modal-input" maxlength="60" value="' +
+      esc(active ? active.name : "") + '" placeholder="' +
+      esc(t("org.searchNamePlaceholder", "e.g. Invoices 2026")) + '">' +
+    '<div class="err-detail hidden" id="orgNameError"></div>',
+    [].concat(
+      [{ label: t("common.cancel", "Cancel"), primary: true }],
+      active ? [{ label: t("org.updateSearch", "Update"), keepOpen: true,
+        onClick: async () => {
+          const name = $("searchName").value.trim();
+          if (!name) { showOrgNameError("org.nameRequired"); return; }
+          const res = await api().updateSearch(active.id, name,
+            JSON.stringify(savedSearchConfig()));
+          if (res && res.error_key) { showOrgNameError(res.error_key); return; }
+          hideModal();
+          await loadOrganization();
+        } }] : [],
+      [{ label: t("org.saveAsNew", "Save as new"), keepOpen: true, onClick: async () => {
+        const name = $("searchName").value.trim();
+        if (!name) { showOrgNameError("org.nameRequired"); return; }
+        const res = await api().saveSearch(name, JSON.stringify(savedSearchConfig()));
+        if (res && res.error_key) { showOrgNameError(res.error_key); return; }
+        hideModal();
+        await loadOrganization();
+      } }]
+    )
+  );
+  const field = $("searchName");
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+function openSearchEditModal(search) {
+  showModal(
+    t("org.editSearch", "Edit saved search"),
+    '<label class="org-modal-label" for="searchName">' + esc(t("org.name", "Name")) + "</label>" +
+    '<input type="text" id="searchName" class="org-modal-input" maxlength="60" value="' +
+      esc(search.name) + '">' +
+    '<div class="err-detail hidden" id="orgNameError"></div>' +
+    '<p class="form-subtitle">' +
+      esc(t("org.searchFiltersHint",
+        "Filters are stored with the search. Re-run it and use “Save search” to change them.")) +
+    "</p>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      { label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+        const res = await api().deleteSearch(search.id);
+        if (res && res.error_key) { reportError(res); return; }
+        if (state.org.activeSearchId === search.id) {
+          state.org.activeSearchId = null;
+          state.org.searchOverride = null;
+        }
+        await afterOrgChange();
+      } },
+      { label: t("common.save", "Save"), keepOpen: true, onClick: async () => {
+        const name = $("searchName").value.trim();
+        if (!name) { showOrgNameError("org.nameRequired"); return; }
+        const res = await api().updateSearch(search.id, name, search.filters || "{}");
+        if (res && res.error_key) { showOrgNameError(res.error_key); return; }
+        hideModal();
+        await loadOrganization();
+      } }
+    ]
+  );
+  const field = $("searchName");
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+
+// The stored configuration of a saved search: the current filter values of
+// the archive plus the active organization filter. Plain structured values
+// (never SQL), validated by the backend on execution.
+function savedSearchConfig() {
+  const cfg = currentFilters();
+  // currentFilters returns null/"" for absent values; the backend treats
+  // those as unset, so drop them to keep the stored search tidy.
+  Object.keys(cfg).forEach((k) => {
+    if (cfg[k] === null || cfg[k] === "") delete cfg[k];
+  });
+  return cfg;
+}
+
+// Run a saved search: its filter configuration takes over the archive
+// controls where they can express it, and everything the controls cannot
+// express (multi-folder, direction, drafts) is kept as an explicit
+// override. References that no longer exist are kept too: an unknown
+// tag or folder matches nothing, so the results can never silently broaden.
+async function executeSavedSearch(search) {
+  let cfg = {};
+  try {
+    const parsed = JSON.parse(search.filters || "{}");
+    if (parsed && typeof parsed === "object") cfg = parsed;
+  } catch (e) { cfg = {}; }
+  resetArchiveControls();
+  state.filters = {
+    search: typeof cfg.search === "string" ? cfg.search : "",
+    folder_id: cfg.folder_id ? Number(cfg.folder_id) : null,
+    date_from: null, date_to: null,
+    party: typeof cfg.party === "string" ? cfg.party : "",
+  };
+  // A single-element folder list is folded into the folder control; a
+  // multi-folder scope stays in the override (the control is single-select).
+  if (Array.isArray(cfg.folder_ids) && cfg.folder_ids.length === 1 && !cfg.folder_id)
+    state.filters.folder_id = Number(cfg.folder_ids[0]);
+  if (cfg.date_from) state.filters.date_from = Number(cfg.date_from);
+  if (cfg.date_to) state.filters.date_to = Number(cfg.date_to);
+  $("searchBox").value = state.filters.search;
+  const fp = $("filterParty");
+  if (fp) fp.value = state.filters.party;
+  const ff = $("filterFrom"), ft = $("filterTo");
+  if (ff) ff.value = state.filters.date_from ? isoFromDate(state.filters.date_from) : "";
+  if (ft) ft.value = state.filters.date_to ? isoFromDate(state.filters.date_to) : "";
+  // Organization filter from the stored configuration.
+  if (cfg.starred) state.org.filter = { type: "starred" };
+  else if (Array.isArray(cfg.tag_ids) && cfg.tag_ids.length)
+    state.org.filter = { type: "tag", ids: cfg.tag_ids.map(Number) };
+  else if (cfg.collection_id) state.org.filter = { type: "collection", id: Number(cfg.collection_id) };
+  else state.org.filter = null;
+  // Everything the archive controls cannot express stays as an override so
+  // the executed search keeps its exact scope.
+  const override = {};
+  ["folder_ids", "direction", "exclude_drafts", "has_attachment",
+   "contact_email", "external_participants", "participant_domain"].forEach((k) => {
+    if (cfg[k] === undefined || cfg[k] === null || cfg[k] === "") return;
+    if (k === "folder_ids") {
+      const ids = cfg[k].filter((x) => x);
+      if (ids.length !== 1) override[k] = ids;   // 0 → ignored, >1 → override
+      return;
+    }
+    override[k] = cfg[k];
+  });
+  state.org.searchOverride = Object.keys(override).length ? { filters: override } : null;
+  state.org.activeSearchId = search.id;
+  state.page = 1;
+  show("archive");
+  await loadFolders();
+  await loadOrganization();
+  // Warn about references this account's archive can no longer resolve.
+  // Runs after the folder/tag lists are loaded so the check is accurate,
+  // and kept on purpose: an unknown reference matches nothing, so the
+  // results can never silently broaden — but it must never be silent either.
+  warnStaleReferences(cfg);
+  loadMessages();
+  renderDetailEmpty();
+  renderDrillBar();
+}
+
+function warnStaleReferences(cfg) {
+  const problems = [];
+  if (cfg.folder_id && folderExists(cfg.folder_id) === false)
+    problems.push(t("org.staleFolder", "a folder that no longer exists"));
+  if (Array.isArray(cfg.tag_ids))
+    for (const tid of cfg.tag_ids)
+      if (tagName(Number(tid)) === null)
+        problems.push(t("org.staleTag", "a tag that no longer exists"));
+  if (cfg.collection_id && collectionName(Number(cfg.collection_id)) === null)
+    problems.push(t("org.staleCollection", "a collection that no longer exists"));
+  if (!problems.length) return;
+  toast(esc(t("org.staleRefs",
+      "This saved search references {items}; it currently matches no messages."))
+    .replace("{items}", "<b>" + esc(Array.from(new Set(problems)).join(", ")) + "</b>"), "info");
+}
+
+function folderExists(folderId) {
+  // Resolved against the folder list currently held in state; while folders
+  // load this answers null (unknown) rather than a false negative.
+  const folders = state.folders || [];
+  if (!folders.length) return null;
+  return folders.some((f) => f.id === folderId);
+}
+
+function isoFromDate(ts) {
+  // Local-calendar date for a date <input>, mirroring the local-midnight
+  // conversion currentFilters() performs in the other direction.
+  const d = new Date(Number(ts) * 1000);
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return d.getFullYear() + "-" + m + "-" + day;
 }
 
 /* ------------------------------------------------------------------- export */
@@ -3639,6 +4654,10 @@ function bindSearchAndFilters() {
   $("btnFilters").addEventListener("click", () => {
     $("filterPanel").classList.toggle("hidden");
   });
+  $("btnSaveSearch").addEventListener("click", () => {
+    if (!state.accounts.length) return;
+    openSaveSearchModal();
+  });
   $("btnApplyFilters").addEventListener("click", () => {
     state.filters.party = $("filterParty").value.trim();
     state.filters.folder_id = $("filterFolder").value ? Number($("filterFolder").value) : null;
@@ -3658,6 +4677,13 @@ function bindSearchAndFilters() {
     state.page = 1;
     resetSelection();
     clearDrill(true);
+    // Reset retires the organization filters and any executed saved search
+    // too: the message list returns to the full archive.
+    state.org.filter = null;
+    state.org.searchOverride = null;
+    state.org.activeSearchId = null;
+    renderOrgSidebar();
+    renderOrgFilterBar();
     loadFolders();
     loadMessages();
   });
