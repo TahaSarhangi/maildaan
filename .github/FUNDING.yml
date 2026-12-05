@@ -1,0 +1,6 @@
+# Funding sources for the MailDaan repository.
+# GitHub displays these on the repo sidebar; the custom link points to the
+# official funding page on the MailDaan product site (bilingual, kept in
+# sync with src/content/project-meta/maildaan.json on the website repo).
+
+custom: ["https://tahasarhangi.github.io/projects/maildaan/#funding-heading"]

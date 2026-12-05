@@ -383,6 +383,20 @@ run `build.bat` then `build-installer.bat` (or `build-installer.bat -Variant off
 for the Full Offline Installer; see [the two installer variants](#two-installers-standard-and-full-offline)
 above and `installer/prerequisites/README.txt`).
 
+## Voluntary support
+
+MailDaan is free and open-source software, and it stays free. Voluntary
+contributions help support ongoing development, maintenance and improvement.
+
+- **Tether (USDT)** — network **TRON (TRC20)**:
+  `TCHvoBFzDT2wCZPoCwQ5bHzUUXXXye57sp`
+
+Send USDT **only** through the TRON (TRC20) network. Transfers sent through any
+other network cannot be received and may be permanently lost.
+
+The full funding page — with a copy-address button and a QR code — lives at
+<https://tahasarhangi.github.io/projects/maildaan/#funding-heading>.
+
 ## Third-party licenses and attribution
 
 MailDaan is licensed under the **MIT License** — see [LICENSE](LICENSE).
