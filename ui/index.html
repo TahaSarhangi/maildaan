@@ -80,6 +80,10 @@
             <svg class="ic"><use href="#i-chart"/></svg>
             <span data-i18n="nav.analytics">Analytics</span>
           </button>
+          <button class="sidebar-link nav-item" id="navContacts">
+            <svg class="ic"><use href="#i-user"/></svg>
+            <span data-i18n="nav.contacts">Contacts &amp; Organizations</span>
+          </button>
           <button class="sidebar-link nav-item" id="navHealth">
             <svg class="ic"><use href="#i-shield"/></svg>
             <span data-i18n="nav.health">Archive Health</span>
@@ -619,6 +623,160 @@
                       </div>
                       <div id="anAttLargest" class="an-table-wrap"></div>
                     </div>
+                  </section>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Contacts &amp; Organizations workspace: a directory of contacts,
+               email domains and explicitly stored organizations, plus one
+               profile per entity that reuses the analytics scope and the
+               verified response pairing. Fully offline; no second analytics
+               engine, no message bodies, no organization inference. -->
+          <section id="screenContacts" class="contacts-view hidden">
+            <div class="contacts-wrap">
+              <!-- Directory toolbar: entity kind, search, sort, organization
+                   filter and the inactivity threshold of the status column. -->
+              <div class="card contacts-toolbar">
+                <div class="co-toolbar-row">
+                  <div class="co-entity-tabs" role="tablist" aria-label="contacts.entityKind">
+                    <button type="button" class="co-tab active" data-co-entity="contact" role="tab"
+                            data-i18n="contacts.tabContacts">Contacts</button>
+                    <button type="button" class="co-tab" data-co-entity="domain" role="tab"
+                            data-i18n="contacts.tabDomains">Email Domains</button>
+                    <button type="button" class="co-tab" data-co-entity="org" role="tab"
+                            data-i18n="contacts.tabOrgs">Organizations</button>
+                  </div>
+                  <label class="filter-field"><span data-i18n="contacts.search">Search</span>
+                    <input type="text" id="coSearch" class="select"
+                           data-i18n-ph="contacts.searchPlaceholder"
+                           placeholder="Name, address or domain…"></label>
+                  <label class="filter-field"><span data-i18n="contacts.sort">Sort by</span>
+                    <select id="coSort" class="select">
+                      <option value="recent" data-i18n="contacts.sortRecent">Most recent message</option>
+                      <option value="messages" data-i18n="contacts.sortMessages">Most messages</option>
+                      <option value="first" data-i18n="contacts.sortFirst">First recorded message</option>
+                      <option value="name" data-i18n="contacts.sortName">Name</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="contacts.orgFilter">Organization</span>
+                    <select id="coOrg" class="select">
+                      <option value="any" data-i18n="contacts.orgAny">Any</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="contacts.page">Per page</span>
+                    <select id="coPage" class="select">
+                      <option value="25" selected>25</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                    </select></label>
+                  <label class="filter-field"><span data-i18n="contacts.inactive">Inactive after</span>
+                    <select id="coInactive" class="select" data-i18n-title="contacts.inactiveTitle"
+                            title="Days without recorded correspondence">
+                      <option value="30">30</option>
+                      <option value="90" selected>90</option>
+                      <option value="180">180</option>
+                      <option value="365">365</option>
+                    </select></label>
+                  <div class="filter-actions co-toolbar-actions">
+                    <button class="btn small" id="coNewOrg">
+                      <svg class="ic"><use href="#i-plus"/></svg>
+                      <span data-i18n="contacts.newOrg">New organization</span>
+                    </button>
+                    <button class="btn small" id="coExport" disabled>
+                      <svg class="ic"><use href="#i-sheet"/></svg>
+                      <span data-i18n="contacts.export">Export profile</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="coStatus" class="co-status"></div>
+              </div>
+
+              <!-- Directory pane -->
+              <div id="coDirectoryPane">
+                <div class="card co-directory-card">
+                  <div id="coTable" class="co-table-wrap"></div>
+                  <div id="coPagination" class="co-pagination"></div>
+                </div>
+              </div>
+
+              <!-- Entity profile pane -->
+              <div id="coProfilePane" class="hidden">
+                <div class="card co-profile-head">
+                  <button class="btn small" id="coBack">
+                    <svg class="ic"><use href="#i-back"/></svg>
+                    <span data-i18n="contacts.back">Directory</span>
+                  </button>
+                  <div id="coIdentity" class="co-identity"></div>
+                  <div class="co-head-actions" id="coHeadActions"></div>
+                </div>
+                <div id="coProfileEmpty" class="co-empty hidden"></div>
+                <div id="coProfileContent">
+                  <div id="coKpis" class="an-kpis"></div>
+                  <div id="coThreadsPanel" class="card an-threads-panel hidden">
+                    <div class="an-threads-text">
+                      <h2 class="card-title" data-i18n="analytics.threadsTitle">Conversations</h2>
+                      <p class="an-threads-note" id="coThreadsNote"></p>
+                      <div id="coThreadsProgress" class="an-threads-progress hidden">
+                        <div class="progress-track"><div id="coThreadsFill" class="progress-fill" style="width:0%"></div></div>
+                        <div id="coThreadsCount" class="progress-count"></div>
+                      </div>
+                    </div>
+                    <div class="an-threads-actions">
+                      <button class="btn btn-primary small" id="coThreadsRun">
+                        <svg class="ic"><use href="#i-mail"/></svg>
+                        <span data-i18n="analytics.threadsRun">Read thread metadata</span>
+                      </button>
+                      <button class="btn btn-danger small hidden" id="coThreadsCancel">
+                        <svg class="ic"><use href="#i-x"/></svg>
+                        <span data-i18n="analytics.threadsCancel">Cancel</span>
+                      </button>
+                    </div>
+                  </div>
+                  <nav id="coTabs" class="an-tabs" role="tablist">
+                    <button type="button" class="an-tab active" data-co-tab="overview" role="tab"
+                            data-i18n="analytics.tabOverview">Overview</button>
+                    <button type="button" class="an-tab" data-co-tab="timeline" role="tab"
+                            data-i18n="analytics.tabActivity">Activity &amp; Time</button>
+                    <button type="button" class="an-tab" data-co-tab="subjects" role="tab"
+                            data-i18n="contacts.tabSubjects">Recurring subjects</button>
+                    <button type="button" class="an-tab" data-co-tab="conversations" role="tab"
+                            data-i18n="analytics.tabConversations">Conversations</button>
+                    <button type="button" class="an-tab" data-co-tab="responses" role="tab"
+                            data-i18n="analytics.tabResponses">Responses</button>
+                    <button type="button" class="an-tab" data-co-tab="attachments" role="tab"
+                            data-i18n="analytics.tabAttachments">Attachments</button>
+                  </nav>
+                  <section id="coPaneOverview" class="an-pane co-pane"></section>
+                  <section id="coPaneTimeline" class="an-pane hidden">
+                    <div class="card an-chart-card an-chart-wide">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" data-i18n="analytics.activityTitle">Correspondence activity</h2>
+                        <span class="an-chart-tools">
+                          <button class="btn btn-ghost small an-save-img" data-co-chart="timeline"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </span>
+                      </div>
+                      <div id="coChartTimeline" class="an-chart an-chart-tall"></div>
+                    </div>
+                  </section>
+                  <section id="coPaneSubjects" class="an-pane hidden">
+                    <div class="card an-chart-card an-chart-wide">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" data-i18n="contacts.subjectsTitle">Recurring subjects</h2>
+                      </div>
+                      <div id="coSubjects"></div>
+                    </div>
+                  </section>
+                  <section id="coPaneConversations" class="an-pane hidden">
+                    <div id="coConversations"></div>
+                  </section>
+                  <section id="coPaneResponses" class="an-pane hidden">
+                    <div id="coResponses"></div>
+                  </section>
+                  <section id="coPaneAttachments" class="an-pane hidden">
+                    <div id="coAttachments"></div>
                   </section>
                 </div>
               </div>

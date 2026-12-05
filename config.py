@@ -66,6 +66,10 @@ DEFAULT_SETTINGS = {
     "language": None,        # 'fa' | 'en' | None (first run)
     "theme": "light",        # 'light' | 'dark'
     "active_account_id": None,
+    # Contacts & Organizations: the inactivity threshold (days) behind the
+    # active/inactive classification of a contact, domain or organization.
+    # Inactivity is a statement about recorded correspondence only.
+    "contact_inactive_days": 90,
 }
 
 # pywebview executes every JavaScript bridge call on its own thread, so two

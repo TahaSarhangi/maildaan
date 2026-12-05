@@ -50,6 +50,7 @@ const state = {
   },
   pendingUpdateVersion: null, // version recorded when the installer was started
   analytics: null,            // analytics workspace state (see anState())
+  contacts: null,             // Contacts & Organizations workspace state (coState())
   // Local organization (tags, starred, notes, saved searches, collections).
   // Per account: reset wholesale on every account switch. `filter` is the
   // organization filter that combines with the archive filters; `searchOverride`
@@ -159,15 +160,21 @@ const VIEW_TITLES = {
   archive: "nav.archive", sync: "nav.syncEmails", settings: "nav.settings",
   analytics: "nav.analytics", account: "accounts.add", language: "appName",
   health: "nav.health", messageSecurity: "security.screenTitle",
+  contacts: "nav.contacts",
 };
 
 function show(view, opts) {
   opts = opts || {};
-  // Leaving the analytics view retires its charts: the instances are
+  // Leaving a charting view retires its charts: the instances are
   // disposed (no hidden canvases or resize listeners) and rebuilt from the
   // stored payload on return.
   if (state.view === "analytics" && view !== "analytics")
     disposeAnalyticsCharts();
+  if (state.view === "contacts" && view !== "contacts") {
+    disposeContactsCharts();
+    const co = state.contacts;
+    if (co && co.threadsPoll) { clearTimeout(co.threadsPoll); co.threadsPoll = null; }
+  }
   state.view = view;
   for (const el of document.querySelectorAll("#content > section")) el.classList.add("hidden");
   const target = $("screen" + view.charAt(0).toUpperCase() + view.slice(1));
@@ -183,6 +190,7 @@ function show(view, opts) {
 function updateNav() {
   $("navArchive").classList.toggle("active", state.view === "archive");
   $("navAnalytics").classList.toggle("active", state.view === "analytics");
+  $("navContacts").classList.toggle("active", state.view === "contacts");
   $("navSync").classList.toggle("active", state.view === "sync");
   $("navHealth").classList.toggle("active", state.view === "health");
   $("navSettings").classList.toggle("active", state.view === "settings");
@@ -316,6 +324,14 @@ async function applyLanguage(lang) {
     else loadAnalyticsFolders();
     syncMoreFiltersLabel();
   }
+  if (state.view === "contacts") {
+    // Labels re-render from the cached payloads; charts keep their data.
+    const co = state.contacts;
+    if (co && co.payload) renderContactsProfile(co.payload);
+    else if (co && co.dirPayload) renderContactsDirectory(co.dirPayload);
+    else if (co) loadContactsDirectory();
+    else goContacts();
+  }
   if (reportState && reportState.open) renderReportDialog();
   if (state.update.popoverOpen) renderUpdatePopover();
   updateTopbar();
@@ -329,6 +345,8 @@ function applyTheme(theme) {
   // the analytics workspace is open re-renders them in the new palette.
   if (state.view === "analytics" && state.analytics && state.analytics.payload)
     renderAnalytics(state.analytics.payload);
+  if (state.view === "contacts" && state.contacts && state.contacts.payload)
+    renderContactsProfile(state.contacts.payload);
 }
 
 async function toggleTheme() {
@@ -503,6 +521,9 @@ async function doSwitch(id) {
   // Strict account isolation: no analytics payload of the previous account
   // may survive the switch, not even as stale figures.
   state.analytics = null;
+  // Same for the Contacts & Organizations workspace: its directory and
+  // profiles are computed from the other account's archive.
+  state.contacts = null;
   // Same for organization data: tags, stars, notes and collections live in
   // the other account's archive and must never leak across.
   state.org = freshOrgState();
@@ -513,6 +534,7 @@ async function doSwitch(id) {
   if (state.view === "archive") goArchive();
   if (state.view === "sync") renderSyncScreen();
   if (state.view === "analytics") goAnalytics();
+  if (state.view === "contacts") goContacts();
   if (state.view === "health") goHealth();
 }
 
@@ -932,6 +954,7 @@ async function deleteMessagesFromArchive(ids, scopedToFolder) {
           // Deleting messages invalidates the analytics figures for the same
           // reason a completed sync does.
           markAnalyticsStale();
+          markContactsStale();
           if (state.view === "archive") {
             loadFolders();
             loadOrganization();   // starred/collected/tagged counts change too
@@ -1030,15 +1053,34 @@ async function openMessage(id) {
   }
   const subject = m.subject || t("viewer.noSubject", "(No subject)");
   let meta = "";
-  const addRow = (label, value) => {
-    if (value) meta += "<dt>" + esc(label) + '</dt><dd dir="auto">' + esc(value) + "</dd>";
+  // One metadata row for From/To/Cc/Bcc. Every participant carries a small
+  // inline control that opens its Contacts & Organizations profile — the
+  // entry point of the workspace from an open message.
+  const participant = (text, email) =>
+    '<span class="dd-participant">' + esc(text) +
+      '<button type="button" class="dd-co" data-co-open="' + esc(email || "") +
+        '" title="' + esc(coKey("openFromMessage", "Open contact profile")) +
+        '" aria-label="' + esc(coKey("openFromMessage", "Open contact profile")) +
+        '">' + icon("user") + "</button></span>";
+  const addRow = (label, value, email) => {
+    if (!value) return;
+    meta += "<dt>" + esc(label) + '</dt><dd dir="auto">' + esc(value) +
+      (email ? '<button type="button" class="dd-co dd-co-single" data-co-open="' +
+        esc(email) + '" title="' +
+        esc(coKey("openFromMessage", "Open contact profile")) +
+        '" aria-label="' + esc(coKey("openFromMessage", "Open contact profile")) +
+        '">' + icon("user") + "</button>" : "") + "</dd>";
   };
-  addRow(t("viewer.from", "From"), (m.sender_name ? m.sender_name + " " : "") + "<" + (m.sender_email || "") + ">");
+  addRow(t("viewer.from", "From"), (m.sender_name ? m.sender_name + " " : "") + "<" + (m.sender_email || "") + ">", m.sender_email);
   ["to", "cc", "bcc"].forEach((kind) => {
     const label = kind === "to" ? t("viewer.to", "To")
       : kind === "cc" ? t("viewer.cc", "CC") : t("viewer.bcc", "BCC");
     const group = (m.recipients || []).filter((r) => r.rtype === kind);
-    if (group.length) addRow(label, group.map((r) => (r.name ? r.name + " " : "") + "<" + r.email + ">").join("; "));
+    if (!group.length) return;
+    meta += "<dt>" + esc(label) + '</dt><dd dir="auto">' +
+      group.map((r) =>
+        participant((r.name ? r.name + " " : "") + "<" + r.email + ">", r.email))
+        .join("; ") + "</dd>";
   });
   addRow(t("viewer.date", "Date"), formatDate(m.date_utc));
   addRow(t("viewer.folders", "Folders"), m.folder_names);
@@ -1144,6 +1186,12 @@ async function openMessage(id) {
     "</div>";
   content.querySelectorAll("[data-att]").forEach((btn) => {
     btn.addEventListener("click", () => saveAttachment(id, Number(btn.getAttribute("data-att"))));
+  });
+  content.querySelectorAll("[data-co-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const email = btn.getAttribute("data-co-open");
+      if (email) { goContacts(); openContactProfile("contact", email); }
+    });
   });
   const saveAll = $("btnSaveAllAtt");
   if (saveAll) saveAll.addEventListener("click", () =>
@@ -2103,6 +2151,7 @@ async function pollProgress() {
     // A completed sync changed the archive: analytics results computed from
     // the previous state are obsolete and refresh on next visit (or now).
     if (report) markAnalyticsStale();
+    if (report) markContactsStale();
     if (report) {
       state.syncReport = report;
       state.accounts = await api().getAccounts();
@@ -6024,15 +6073,41 @@ function renderDrillBar() {
     .replace("{label}", drill.labelParam || "")
     .replace("{name}", drill.labelParam || "")
     .replace("{domain}", drill.labelParam || "");
+  // A drill opened from the Contacts & Organizations workspace returns
+  // there instead of to the analytics view; the same shared bar states it.
+  const fromContacts = drill.back === "contacts";
+  const backLabel = fromContacts
+    ? coKey("backToContacts", "Back to contacts")
+    : anKey("backToAnalytics", "Back to analytics");
+  const backIcon = fromContacts ? "user" : "chart";
+  // The profile entry point of the drilled entity (a correspondent or a
+  // domain ranking of the analytics workspace, or a profile figure): the
+  // filters of the drill itself identify the entity, so one click opens it.
+  const f = drill.filters || {};
+  const profile = f.contact_email
+    ? { kind: "contact", key: f.contact_email }
+    : f.entity_domains && f.entity_domains.length === 1
+      ? { kind: "domain", key: f.entity_domains[0] }
+      : f.participant_domain ? { kind: "domain", key: f.participant_domain } : null;
   bar.innerHTML =
-    '<span class="drill-label">' + icon("chart") +
-      esc(anKey("drillFrom", "Analytics scope")) + "</span>" +
+    '<span class="drill-label">' + icon(fromContacts ? "user" : "chart") +
+      esc(fromContacts ? coKey("drillFromContacts", "Contacts & Organizations")
+                       : anKey("drillFrom", "Analytics scope")) + "</span>" +
     '<span class="drill-scope">' + esc(label) + "</span>" +
-    '<button class="btn" id="drillBack">' +
-      esc(anKey("backToAnalytics", "Back to analytics")) + "</button>" +
+    (profile ? '<button class="btn drill-profile" id="drillProfile">' +
+      icon("user") + esc(coKey("openProfile", "Open profile")) + "</button>" : "") +
+    '<button class="btn" id="drillBack">' + icon(backIcon) +
+      esc(backLabel) + "</button>" +
     '<button class="btn drill-clear" id="drillClear" title="' +
       esc(t("common.close", "Close")) + '">' + icon("x") + "</button>";
-  $("drillBack").addEventListener("click", () => goAnalytics());
+  $("drillBack").addEventListener("click", () =>
+    fromContacts ? goContacts() : goAnalytics());
+  const prof = $("drillProfile");
+  if (prof) prof.addEventListener("click", () => {
+    clearDrill(true);
+    goContacts();
+    openContactProfile(profile.kind, profile.key);
+  });
   $("drillClear").addEventListener("click", () => clearDrill(false));
 }
 
@@ -6067,6 +6142,1315 @@ async function saveAnalyticsImage(key) {
     toast(esc(t("common.savedToFile", "Saved to:")) + "<br>" + esc(res.path), "success");
   } catch (e) {
     toast("<div>" + esc(anKey("invalidImage", "The chart image could not be saved.")) + "</div>", "error");
+  }
+}
+
+/* ------------------------------------------------- contacts & organizations
+ *
+ * One directory of contacts, email domains and explicitly stored
+ * organizations, plus one profile per entity. Every figure is computed
+ * backend-side over the analytics infrastructure (shared scope, shared
+ * participant definition, verified response pairing, attachment
+ * analytics): this layer presents those results and adds the local
+ * organization directory edits — the only writable part, which never
+ * touches a message, a contact or an attachment record.
+ *
+ * Presentation mirrors the analytics workspace on purpose: the same KPI
+ * cards, the same drill-down channel (the archive drill bar is shared —
+ * a drill opened here returns here), the same on-demand section tabs and
+ * the same chart tooling, so a figure means the same thing in both.
+ */
+
+const CO_PANE_IDS = {
+  overview: "coPaneOverview", timeline: "coPaneTimeline",
+  subjects: "coPaneSubjects", conversations: "coPaneConversations",
+  responses: "coPaneResponses", attachments: "coPaneAttachments",
+};
+
+function coState() {
+  if (!state.contacts) {
+    state.contacts = {
+      entity: "contact", query: "", sort: "recent", orgId: "any",
+      page: 1, pageSize: 25, total: 0,
+      dirSeq: 0, proSeq: 0, loading: false, stale: false,
+      dirPayload: null,       // last directory page
+      organizations: [],      // org list of the association filter
+      profile: null,          // {kind, key} of the open entity
+      payload: null,          // profile payload (overview + cached sections)
+      section: "overview",
+      charts: {},             // echarts instances by container id
+      threads: null, threadsPoll: null,
+    };
+  }
+  return state.contacts;
+}
+function coKey(key, fallback) { return t("contacts." + key, fallback); }
+
+// Org-action errors come back as snake_case keys; every presentation site
+// maps them to the same camelCase locale key with the key itself as the
+// last-resort text.
+function coErrorText(res) {
+  const key = String((res && res.error) || "");
+  if (!key) return t("common.error", "Error");
+  const camel = key.replace(/_([a-z])/g, (m, c) => c.toUpperCase());
+  return t("contacts.err" + camel.charAt(0).toUpperCase() + camel.slice(1), key);
+}
+
+// Relationship-status badge. Inactivity is a statement about locally
+// recorded correspondence only: neutral colors, never a warning hue, so
+// 'inactive' can never be read as a verdict about a person or a customer.
+function coStatusBadge(status) {
+  const map = {
+    active: ["co-active", "statusActive", "Active"],
+    inactive: ["co-inactive", "statusInactive", "Inactive"],
+    unknown: ["co-unknown", "statusUnknown", "Unknown"],
+  };
+  const m = map[status] || map.unknown;
+  return '<span class="co-badge ' + m[0] + '">' + coKey(m[1], m[2]) + "</span>";
+}
+
+function goContacts() {
+  const co = coState();
+  // The analytics thread poller would keep polling with no analytics view
+  // to refresh: it is stopped here and resumed by goAnalytics().
+  const an = state.analytics;
+  if (an && an.threadsPoll) { clearTimeout(an.threadsPoll); an.threadsPoll = null; }
+  show("contacts");
+  if (co.profile) {                 // returning mid-profile honors the open entity
+    syncContactsToolbar();
+    if (co.stale) loadContactsProfile(co.payload ? co.payload.sections : ["overview"]);
+    else if (co.payload) renderContactsProfile(co.payload);
+    else loadContactsProfile(["overview"]);
+    return;
+  }
+  syncContactsToolbar();
+  if (co.stale || !co.dirPayload) loadContactsDirectory();
+  else renderContactsDirectory(co.dirPayload);
+}
+
+function markContactsStale() {
+  const co = state.contacts;
+  if (!co) return;                  // workspace never opened: nothing cached
+  co.stale = true;
+  if (state.view !== "contacts") return;
+  if (co.profile) loadContactsProfile(co.payload ? co.payload.sections : ["overview"]);
+  else loadContactsDirectory();
+}
+
+// The export button and the directory/profile views share one toolbar; it
+// is re-synced after every directory response and after profile loads.
+function syncContactsToolbar() {
+  const co = coState();
+  document.querySelectorAll("[data-co-entity]").forEach((btn) => {
+    const on = btn.getAttribute("data-co-entity") === co.entity;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  const orgSel = $("coOrg");
+  if (orgSel) {
+    const keep = String(co.orgId);
+    orgSel.innerHTML = '<option value="any">' + esc(coKey("orgAny", "Any")) + "</option>" +
+      (co.organizations || []).map((o) =>
+        '<option value="' + o.id + '">' + esc(o.name) + "</option>").join("") +
+      '<option value="none">' + esc(coKey("orgUnassociated", "Not associated")) + "</option>";
+    const known = keep === "any" || keep === "none" ||
+      (co.organizations || []).some((o) => String(o.id) === keep);
+    orgSel.value = known ? keep : "any";
+  }
+  const q = $("coSearch");
+  if (q && q.value !== co.query) q.value = co.query;
+  const sortSel = $("coSort");
+  if (sortSel) sortSel.value = co.sort;
+  const pageSel = $("coPage");
+  if (pageSel) pageSel.value = String(co.pageSize);
+  const inact = $("coInactive");
+  if (inact) {
+    const days = co.inactive || state.contactInactiveDays || 90;
+    const opt = Array.from(inact.options).find((o) => Number(o.value) === days);
+    inact.value = opt ? opt.value : "90";
+  }
+  const exp = $("coExport");
+  if (exp) exp.disabled = !co.profile;
+}
+
+/* -------------------------------------------------------------- directory */
+
+function contactsOptions() {
+  const co = coState();
+  return {
+    entity: co.entity, query: co.query, sort: co.sort,
+    org_id: co.orgId, page: co.page, page_size: co.pageSize,
+  };
+}
+
+async function loadContactsDirectory() {
+  const co = coState();
+  if (!activeAccount()) {
+    $("coTable").innerHTML = emptyStateHtml("noAccount");
+    bindEmptyActions();
+    $("coPagination").innerHTML = "";
+    renderContactsStatus(null);
+    return;
+  }
+  const seq = ++co.dirSeq;
+  co.loading = true;
+  renderContactsStatus(null);
+  $("coTable").innerHTML = '<div class="an-loading"><span class="upd-spinner"></span>' +
+    esc(coKey("loading", "Loading…")) + "</div>";
+  $("coPagination").innerHTML = "";
+  let res = null;
+  try {
+    res = await api().contactsDirectory(JSON.stringify(contactsOptions()));
+  } catch (e) { res = { error_key: "contacts.failed" }; }
+  if (seq !== co.dirSeq) return;    // a newer directory request supersedes this one
+  co.loading = false;
+  if (!res || res.error_key) {
+    if (res) reportError(res);
+    $("coTable").innerHTML = '<div class="an-error">' + icon("spam") +
+      '<div class="an-error-text">' +
+      (errorResultHtml(res) || esc(t("common.error", "Error"))) + "</div>" +
+      '<button class="btn" id="coRetry">' + esc(t("common.retry", "Retry")) + "</button></div>";
+    const btn = $("coRetry");
+    if (btn) btn.addEventListener("click", () => loadContactsDirectory());
+    return;
+  }
+  co.stale = false;
+  co.dirPayload = res;
+  renderContactsDirectory(res);
+}
+
+function renderContactsStatus(res) {
+  const box = $("coStatus");
+  if (!box) return;
+  if (!res) { box.innerHTML = ""; return; }
+  const word = res.entity === "contact" ? coKey("entitiesContacts", "contacts")
+    : res.entity === "domain" ? coKey("entitiesDomains", "email domains")
+    : coKey("entitiesOrgs", "organizations");
+  // The directory reports the shared participant definition and the
+  // all-time basis of the status column, so the basis is never a guess.
+  box.innerHTML = icon("info") + "<span>" +
+    anNum(res.total || 0) + " " + esc(word) + " • " +
+    esc(coKey("dirBasis", "All folders, all time; drafts excluded. Status, first and last message cover the entire local archive.")) +
+    "</span>" +
+    (res.elapsed_ms ? '<span class="co-ms">' +
+      esc(coKey("computedIn", "computed in") + " " + anNum(res.elapsed_ms) + " ms") +
+      "</span>" : "");
+}
+
+function renderContactsDirectory(res) {
+  const co = coState();
+  co.total = res.total || 0;
+  co.organizations = res.organizations || [];
+  co.entity = res.entity;
+  co.page = res.page || 1;
+  syncContactsToolbar();
+  renderContactsStatus(res);
+  // A directory response that lands while a profile is open only refreshes
+  // the cached page behind it: it may never close the open profile. The
+  // organization editor refreshes the directory right before opening the
+  // new organization's profile, so the two responses can arrive in either
+  // order — the profile must survive both.
+  if (!co.profile) {
+    $("coDirectoryPane").classList.remove("hidden");
+    $("coProfilePane").classList.add("hidden");
+  }
+  const box = $("coTable");
+  const rows = res.rows || [];
+  if (!rows.length) {
+    box.innerHTML = '<div class="state-box">' + icon("user") +
+      '<p class="state-title">' + esc(coKey("dirEmptyTitle", "Nothing recorded")) + "</p>" +
+      '<p class="state-text">' + esc(coKey("dirEmptyBody",
+        "No entity of this kind matches the current search and filters.")) + "</p></div>";
+    renderContactsPagination(res);
+    return;
+  }
+  const num = (v) => '<td class="num">' + anNum(v || 0) + "</td>";
+  const date = (v) => '<td class="date">' + anDate(v) + "</td>";
+  // One status cell; the title attribute states the basis, so hover also
+  // explains where the classification comes from.
+  const status = (r) => '<td>' + coStatusBadge(r.status) + "</td>";
+  const orgChips = (r) => {
+    const names = String(r.org_names || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const ids = String(r.org_ids || "").split(",").map((x) => x.trim()).filter(Boolean);
+    if (!names.length) return '<td class="muted">' + esc(coKey("noOrg", "—")) + "</td>";
+    return '<td>' + names.map((n, i) =>
+      '<button class="co-chip" data-co-org="' + esc(ids[i] || "") + '" title="' +
+      esc(coKey("openOrg", "Open organization profile")) + '">' + esc(n) + "</button>")
+      .join(" ") + "</td>";
+  };
+  let html = '<div class="co-table"><table dir="auto"><thead><tr>';
+  const kind = res.entity;
+  if (kind === "contact") {
+    html += "<th>" + esc(coKey("colContact", "Contact")) + "</th>" +
+      "<th>" + esc(anKey("messagesCol", "Messages")) + "</th>" +
+      "<th>" + esc(anKey("incoming", "Incoming")) + "</th>" +
+      "<th>" + esc(anKey("outgoing", "Outgoing")) + "</th>" +
+      "<th>" + esc(anKey("attachments", "Attachments")) + "</th>" +
+      "<th>" + esc(coKey("colFirst", "First recorded")) + "</th>" +
+      "<th>" + esc(coKey("colLast", "Last recorded")) + "</th>" +
+      "<th>" + esc(coKey("colStatus", "Status")) + "</th>" +
+      "<th>" + esc(coKey("colOrgs", "Organizations")) + "</th></tr></thead><tbody>";
+    for (const r of rows) {
+      const name = (r.display_name && r.display_name !== r.email) ? r.display_name : "";
+      html += '<tr data-co-row="contact" data-key="' + esc(r.email) + '" tabindex="0">' +
+        '<td class="co-main"><div class="co-name">' + esc(name || r.email) + "</div>" +
+        (name ? '<div class="co-sub" dir="ltr">' + esc(r.email) + "</div>" : "") +
+        (name ? "" : '<div class="co-sub co-sub-note">' +
+          esc(coKey("unnamedContact", "no display name recorded")) + "</div>") + "</td>" +
+        num(r.messages) + num(r.incoming) + num(r.outgoing) + num(r.attachments) +
+        date(r.first_seen) + date(r.last_seen) + status(r) + orgChips(r) + "</tr>";
+    }
+  } else if (kind === "domain") {
+    html += "<th>" + esc(coKey("colDomain", "Email domain")) + "</th>" +
+      "<th>" + esc(coKey("colContacts", "Contacts")) + "</th>" +
+      "<th>" + esc(anKey("messagesCol", "Messages")) + "</th>" +
+      "<th>" + esc(anKey("incoming", "Incoming")) + "</th>" +
+      "<th>" + esc(anKey("outgoing", "Outgoing")) + "</th>" +
+      "<th>" + esc(anKey("attachments", "Attachments")) + "</th>" +
+      "<th>" + esc(coKey("colFirst", "First recorded")) + "</th>" +
+      "<th>" + esc(coKey("colLast", "Last recorded")) + "</th>" +
+      "<th>" + esc(coKey("colStatus", "Status")) + "</th>" +
+      "<th>" + esc(coKey("colType", "Type")) + "</th></tr></thead><tbody>";
+    for (const r of rows) {
+      const type = r.is_public_provider
+        ? '<span class="co-tag co-provider">' + esc(coKey("tagProvider", "Public provider")) + "</span>"
+        : r.is_organization
+          ? '<span class="co-tag co-org">' + esc(coKey("tagOrgDomain", "Organization domain")) + "</span>"
+          : '<span class="co-tag co-custom">' + esc(coKey("tagCustom", "Custom domain")) + "</span>";
+      html += '<tr data-co-row="domain" data-key="' + esc(r.domain) + '" tabindex="0">' +
+        '<td class="co-main"><div class="co-name" dir="ltr">' + esc(r.domain) + "</div>" +
+        '<div class="co-sub co-sub-note">' + type + "</div></td>" +
+        num(r.contacts) + num(r.messages) + num(r.incoming) + num(r.outgoing) +
+        num(r.attachments) + date(r.first_seen) + date(r.last_seen) + status(r) +
+        orgChips(r) + "</tr>";
+    }
+  } else {
+    html += "<th>" + esc(coKey("colOrg", "Organization")) + "</th>" +
+      "<th>" + esc(coKey("colMembers", "Members")) + "</th>" +
+      "<th>" + esc(anKey("messagesCol", "Messages")) + "</th>" +
+      "<th>" + esc(anKey("incoming", "Incoming")) + "</th>" +
+      "<th>" + esc(anKey("outgoing", "Outgoing")) + "</th>" +
+      "<th>" + esc(anKey("attachments", "Attachments")) + "</th>" +
+      "<th>" + esc(coKey("colFirst", "First recorded")) + "</th>" +
+      "<th>" + esc(coKey("colLast", "Last recorded")) + "</th>" +
+      "<th>" + esc(coKey("colStatus", "Status")) + "</th>" +
+      "<th>" + esc(coKey("colActions", "Actions")) + "</th></tr></thead><tbody>";
+    for (const r of rows) {
+      const members = anNum(r.contact_count || 0) + " " + coKey("members", "addresses") +
+        " • " + anNum(r.domain_count || 0) + " " + coKey("domains", "domains");
+      html += '<tr data-co-row="org" data-key="' + r.id + '" tabindex="0">' +
+        '<td class="co-main"><div class="co-name">' + esc(r.name) + "</div>" +
+        '<div class="co-sub co-sub-note">' + esc(members) + "</div>" +
+        (r.note ? '<div class="co-sub co-sub-note">' + esc(r.note) + "</div>" : "") +
+        "</td>" +
+        '<td class="num">' + anNum((r.contact_count || 0) + (r.domain_count || 0)) + "</td>" +
+        num(r.messages) + num(r.incoming) + num(r.outgoing) + num(r.attachments) +
+        date(r.first_seen) + date(r.last_seen) + status(r) +
+        '<td class="co-actions"><button class="btn small" data-co-edit="' + r.id + '">' +
+        esc(t("common.edit", "Edit")) + "</button> " +
+        '<button class="btn small btn-danger" data-co-delete="' + r.id + '">' +
+        esc(t("common.delete", "Delete")) + "</button></td></tr>";
+    }
+  }
+  html += "</tbody></table></div>";
+  box.innerHTML = html;
+  renderContactsPagination(res);
+}
+
+function renderContactsPagination(res) {
+  const box = $("coPagination");
+  if (!box) return;
+  const size = res.page_size || 25;
+  const pages = Math.max(1, Math.ceil((res.total || 0) / size));
+  const cur = Math.min(res.page || 1, pages);
+  const prevArrow = state.lang === "fa" ? "arrow-right" : "arrow-left";
+  const nextArrow = state.lang === "fa" ? "arrow-left" : "arrow-right";
+  box.innerHTML =
+    '<button class="btn small" data-co-page="prev"' + (cur <= 1 ? " disabled" : "") + '>' +
+      icon(prevArrow) + '<span>' + esc(t("list.prev", "Previous")) + "</span></button>" +
+    '<span class="co-page-label">' +
+      esc(coKey("pageOf", "Page {n} of {m}")
+        .replace("{n}", anNum(cur)).replace("{m}", anNum(pages))) +
+      " • " + esc(coKey("entitiesTotal", "{n} entries").replace("{n}", anNum(res.total || 0))) +
+    "</span>" +
+    '<button class="btn small" data-co-page="next"' + (cur >= pages ? " disabled" : "") + '>' +
+      '<span>' + esc(t("list.next", "Next")) + "</span>" + icon(nextArrow) + "</button>";
+}
+
+/* ---------------------------------------------------------------- profile */
+
+// Opens one entity profile. Called from a directory row, the message
+// viewer, an organization chip or the drill bar of the archive view.
+function openContactProfile(kind, key) {
+  const co = coState();
+  co.profile = { kind: String(kind), key: String(key) };
+  co.payload = null;
+  co.section = "overview";
+  disposeContactsCharts();
+  // syncContactsToolbar also enables the toolbar's export button, which is
+  // bound to the open profile — without it the button would stay disabled
+  // when the profile is reached from a directory row.
+  syncContactsToolbar();
+  $("coDirectoryPane").classList.add("hidden");
+  $("coProfilePane").classList.remove("hidden");
+  $("coProfileEmpty").classList.add("hidden");
+  $("coProfileContent").classList.add("hidden");
+  loadContactsProfile(["overview"]);
+}
+
+function coProfileBody(sections) {
+  const co = coState();
+  const body = {
+    kind: co.profile.kind, key: co.profile.key,
+    limit: 10,
+    // The workspace reports the all-time scope: the toolbar offers no
+    // period/folder/direction choices, so the request stays untainted.
+  };
+  if (Array.isArray(sections) && sections.length) body.sections = sections.join(",");
+  return body;
+}
+
+function coHasSection(p, section) {
+  if (!p) return false;
+  if (section === "overview") return true;
+  if (section === "conversations") return !!(p.threads && p.threads.conversations);
+  if (section === "responses") return !!(p.threads && p.threads.replies);
+  return !!p[{ timeline: "activity", subjects: "subjects",
+               attachments: "attachments_detail" }[section]];
+}
+
+async function loadContactsProfile(sections) {
+  const co = coState();
+  if (!co.profile) return;
+  if (!activeAccount()) {
+    renderContactsProfileEmpty("noAccount");
+    return;
+  }
+  const seq = ++co.proSeq;
+  $("coProfileEmpty").classList.add("hidden");
+  $("coProfileContent").classList.add("hidden");
+  $("coKpis").innerHTML = '<div class="an-loading"><span class="upd-spinner"></span>' +
+    esc(coKey("loading", "Loading…")) + "</div>";
+  let res = null;
+  try {
+    res = await api().contactsProfile(JSON.stringify(coProfileBody(sections)));
+  } catch (e) { res = { error_key: "contacts.failed" }; }
+  if (seq !== co.proSeq) return;    // superseded (another entity or section)
+  if (!res || res.error_key) {
+    if (res && res.error_key === "contacts.notFound") {
+      co.payload = null;
+      renderContactsProfileEmpty("notFound");
+      return;
+    }
+    if (res) reportError(res);
+    renderContactsProfileEmpty("error");
+    return;
+  }
+  co.stale = false;
+  // A same-entity response merges (sections are additive, the overview is
+  // always present); a different entity replaces the payload wholesale.
+  if (co.payload && co.payload.identity && res.identity &&
+      co.payload.identity.kind === res.identity.kind &&
+      String(co.payload.identity.key) === String(res.identity.key)) {
+    Object.keys(res).forEach((k) => {
+      if (k === "threads" && co.payload.threads && res.threads) {
+        Object.keys(res.threads).forEach((sk) => {
+          co.payload.threads[sk] = res.threads[sk];
+        });
+        return;
+      }
+      co.payload[k] = res[k];
+    });
+  } else {
+    co.payload = res;
+  }
+  renderContactsProfile(co.payload);
+}
+
+function renderContactsProfileEmpty(kind) {
+  $("coProfileContent").classList.add("hidden");
+  $("coKpis").innerHTML = "";
+  const box = $("coProfileEmpty");
+  box.classList.remove("hidden");
+  if (kind === "noAccount") { box.innerHTML = emptyStateHtml("noAccount"); bindEmptyActions(); return; }
+  if (kind === "notFound") {
+    box.innerHTML = '<div class="state-box">' + icon("user") +
+      '<p class="state-title">' + esc(coKey("notFoundTitle", "Entity not found")) + "</p>" +
+      '<p class="state-text">' + esc(coKey("notFoundBody",
+        "This entity is not recorded in this account's archive (anymore).")) + "</p>" +
+      '<button class="btn" id="coNotFoundBack">' +
+      esc(coKey("back", "Directory")) + "</button></div>";
+    const btn = $("coNotFoundBack");
+    if (btn) btn.addEventListener("click", closeContactProfile);
+    return;
+  }
+  box.innerHTML = '<div class="an-error">' + icon("spam") +
+    '<div class="an-error-text">' + esc(t("common.error", "Error")) + "</div>" +
+    '<button class="btn" id="coRetry">' + esc(t("common.retry", "Retry")) + "</button></div>";
+  const btn = $("coRetry");
+  if (btn) btn.addEventListener("click",
+    () => loadContactsProfile(co.payload ? co.payload.sections : ["overview"]));
+}
+
+function closeContactProfile() {
+  const co = coState();
+  co.profile = null;
+  co.payload = null;
+  disposeContactsCharts();
+  if (co.threadsPoll) { clearTimeout(co.threadsPoll); co.threadsPoll = null; }
+  syncContactsToolbar();
+  $("coProfilePane").classList.add("hidden");
+  $("coDirectoryPane").classList.remove("hidden");
+  loadContactsDirectory();
+}
+
+function syncContactsPanes() {
+  const co = coState();
+  const key = co.section || "overview";
+  document.querySelectorAll("[data-co-tab]").forEach((btn) => {
+    const on = btn.getAttribute("data-co-tab") === key;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  for (const pane of Object.keys(CO_PANE_IDS))
+    $(CO_PANE_IDS[pane]).classList.toggle("hidden", pane !== key);
+}
+
+function setContactsSection(key) {
+  const co = coState();
+  // Clicking the active tab is a no-op only while its block is present: a
+  // section whose block is missing must reload, or the workspace sticks.
+  if (!CO_PANE_IDS[key] ||
+      (co.section === key && coHasSection(co.payload || {}, key))) return;
+  co.section = key;
+  syncContactsPanes();
+  // Release the hidden panes' canvases: returning rebuilds them.
+  if (key !== "timeline") disposeContactsCharts();
+  if (!co.payload || co.stale || !coHasSection(co.payload, key))
+    loadContactsProfile([key]);
+  else renderContactsProfile(co.payload);
+}
+
+function coIdentityTitle(p) {
+  const id = p.identity || {};
+  if (id.kind === "contact") return id.display_name || id.email || id.key;
+  if (id.kind === "domain") return id.domain || id.key;
+  return id.name || coKey("untitledOrg", "(untitled organization)");
+}
+
+function renderContactsProfile(p) {
+  const co = coState();
+  $("coProfileEmpty").classList.add("hidden");
+  $("coProfileContent").classList.remove("hidden");
+  renderCoIdentity(p);
+  renderCoKpis(p);
+  renderCoOverview(p);
+  renderCoThreadsPanel(p);
+  syncContactsPanes();
+  // The on-demand sections render only when their block is present AND
+  // their pane is the active one — the same rule as the analytics
+  // workspace: a chart built into a hidden pane is created at zero size,
+  // and switching back re-renders from the cached block anyway. An absent
+  // block on the active tab is the section's 'not loaded yet' state,
+  // shown as an empty placeholder while its load is in flight.
+  const active = co.section || "overview";
+  const empty = (box) => {
+    if (box) box.innerHTML = '<div class="an-chart-empty">' +
+      esc(coKey("sectionLoading", "Loading this section…")) + "</div>";
+  };
+  if (active === "timeline") {
+    if (coHasSection(p, "timeline")) renderCoTimeline(p);
+    else empty($("coChartTimeline"));
+  }
+  if (active === "subjects") {
+    if (coHasSection(p, "subjects")) renderCoSubjects(p);
+    else empty($("coSubjects"));
+  }
+  if (active === "conversations") {
+    if (coHasSection(p, "conversations")) renderCoConversations(p);
+    else empty($("coConversations"));
+  }
+  if (active === "responses") {
+    if (coHasSection(p, "responses")) renderCoResponses(p);
+    else empty($("coResponses"));
+  }
+  if (active === "attachments") {
+    if (coHasSection(p, "attachments")) renderCoAttachments(p);
+    else empty($("coAttachments"));
+  }
+}
+
+function renderCoIdentity(p) {
+  const id = p.identity || {};
+  const box = $("coIdentity");
+  const kindLabel = id.kind === "contact" ? coKey("kindContact", "Contact")
+    : id.kind === "domain" ? coKey("kindDomain", "Email domain")
+    : coKey("kindOrg", "Organization");
+  const main = coIdentityTitle(p);
+  let sub = "";
+  if (id.kind === "contact") {
+    sub = '<div class="co-id-sub" dir="ltr">' + esc(id.email || "") + "</div>";
+  } else if (id.kind === "domain") {
+    sub = '<div class="co-id-sub" dir="ltr">' + esc(id.domain || "") + "</div>";
+  } else {
+    const counts = anNum(id.member_count || 0) + " " + coKey("memberAddresses", "member addresses") +
+      " • " + anNum(id.member_domain_count || 0) + " " + coKey("memberDomains", "member domains");
+    sub = '<div class="co-id-sub">' + esc(counts) + "</div>";
+    if (id.note) sub += '<div class="co-id-sub co-sub-note">' + esc(id.note) + "</div>";
+  }
+  const rec = p.recorded || {};
+  box.innerHTML =
+    '<div class="co-id-kind">' + esc(kindLabel) + "</div>" +
+    '<div class="co-id-name" dir="auto">' + esc(main) + "</div>" + sub +
+    '<div class="co-id-meta">' +
+      coStatusBadge(p.status) +
+      '<span class="co-id-dates">' +
+        esc(coKey("recordedAll", "Recorded: {first} – {last} • {n} messages (entire local archive)")
+          .replace("{first}", anDate(rec.first_seen))
+          .replace("{last}", anDate(rec.last_seen))
+          .replace("{n}", anNum(rec.messages || 0))) +
+      "</span>" +
+      '<span class="co-id-threshold">' +
+        esc(coKey("thresholdLabel", "inactive after {n} days")
+          .replace("{n}", anNum(p.inactive_days || 90))) + "</span>" +
+    "</div>";
+  // Head actions: the drill-down into the archive, the workbook export and
+  // (for an organization) the directory editor.
+  const act = $("coHeadActions");
+  const exportBtn = '<button class="btn small" id="coHeadExport">' + icon("sheet") +
+    '<span>' + esc(coKey("export", "Export profile")) + "</span></button>";
+  const editBtn = id.kind === "org"
+    ? '<button class="btn small" id="coHeadEdit">' + icon("edit") +
+      '<span>' + esc(t("common.edit", "Edit")) + "</span></button>"
+    : "";
+  act.innerHTML = '<button class="btn small" id="coHeadDrill">' + icon("search") +
+      '<span>' + esc(coKey("showMessages", "Show messages")) + "</span></button>" +
+    editBtn + exportBtn;
+  $("coHeadDrill").addEventListener("click", () =>
+    contactsDrill({}, "drillEntity", coIdentityTitle(p)));
+  const headEdit = $("coHeadEdit");
+  if (headEdit) headEdit.addEventListener("click", () => openOrgEditor(p));
+  $("coHeadExport").addEventListener("click", onContactsExport);
+}
+
+function renderCoKpis(p) {
+  const k = p.kpis || {};
+  const att = p.attachments || {};
+  const id = p.identity || {};
+  const card = (label, value, kpiId) =>
+    '<div class="an-kpi' + (kpiId ? " an-kpi-click" : "") + '"' +
+      (kpiId ? ' data-co-kpi="' + kpiId + '"' : "") + '>' +
+      '<div class="an-kpi-label">' + esc(label) + "</div>" +
+      '<div class="an-kpi-value">' + value + "</div></div>";
+  const bytes = anBytes(att.metadata_bytes || 0);
+  $("coKpis").innerHTML =
+    card(coKey("kpiTotal", "Messages in scope"), anNum(k.total || 0), "total") +
+    card(anKey("incoming", "Incoming"), anNum(k.incoming || 0), "incoming") +
+    card(anKey("outgoing", "Outgoing"), anNum(k.outgoing || 0), "outgoing") +
+    card(anKey("drafts", "Drafts"), anNum(k.drafts || 0), "") +
+    card(anKey("undated", "Undated"), anNum(k.undated || 0), "undated") +
+    card(anKey("attachments", "Attachments"), anNum(att.attachments || 0), "attachments") +
+    card(coKey("kpiAttVolume", "Known attachment volume"), bytes, "") +
+    (id.kind !== "contact"
+      ? card(coKey("kpiMembers", "Member addresses"), anNum(id.member_count || 0), "")
+      : card(coKey("kpiDomains", "Member domains"), anNum(id.member_domain_count || 0), ""));
+}
+
+function renderCoOverview(p) {
+  const id = p.identity || {};
+  const rec = p.recorded || {};
+  const box = $("coPaneOverview");
+  // The notes the profile carries are the caveats every figure of this
+  // profile needs stated next to it: non-additivity, the status basis,
+  // undated messages, incomplete rows, public-provider domains and empty
+  // organizations.
+  const noteTexts = {
+    undated: anKey("noteUndated", "Undated messages are counted but never placed in time."),
+    incomplete: anKey("noteIncomplete",
+      "Some messages of this scope were archived without full metadata; their attachment data may be missing even though the original email had attachments."),
+    public_provider: coKey("notePublicProvider",
+      "This domain is a public email provider shared by unrelated users; it is never an organization by itself, and it was never auto-associated."),
+    no_members: coKey("noteNoMembers",
+      "This organization currently has no stored domain or contact association, so no message belongs to it yet."),
+    shared_provider_domain: coKey("noteSharedProviderDomain",
+      "One or more stored domains of this organization are shared public email providers. Such a domain never expands the membership to its unrelated users: only the explicitly associated contact addresses are members through it."),
+  };
+  const notes = (p.notes || []).filter((n) => noteTexts[n]).map((n) => noteTexts[n]);
+  notes.unshift(coKey("noteNonAdditive",
+    "Incoming and outgoing are per entity and NOT additive across entities: one message can be incoming for one entity and outgoing for another. Never sum entity figures into an archive-wide total."));
+  notes.push(coKey("noteStatus",
+    "Active / inactive / unknown describes locally recorded correspondence only — never customers, relationships or commercial intent. The status covers the entire local archive, not the selected period."));
+
+  let html = '<div class="an-charts">';
+  // Recorded correspondence card: the all-time basis of the status.
+  html += '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("cardRecorded", "Recorded correspondence (all time)")) + "</h2></div>" +
+    '<div class="co-kv">' +
+    '<div><span class="co-kv-label">' + esc(coKey("recordedMessages", "Messages")) +
+      '</span><span class="co-kv-value">' + anNum(rec.messages || 0) + "</span></div>" +
+    '<div><span class="co-kv-label">' + esc(coKey("recordedFirst", "First recorded")) +
+      '</span><span class="co-kv-value">' + anDate(rec.first_seen) + "</span></div>" +
+    '<div><span class="co-kv-label">' + esc(coKey("recordedLast", "Last recorded")) +
+      '</span><span class="co-kv-value">' + anDate(rec.last_seen) + "</span></div>" +
+    '<div><span class="co-kv-label">' + esc(coKey("statusBasis", "Status")) +
+      '</span><span class="co-kv-value">' + coStatusBadge(p.status) + "</span></div>" +
+    "</div></div>";
+
+  // Names recorded for one contact address (contacts only).
+  if (id.kind === "contact" && (p.names || []).length) {
+    html += '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+      esc(coKey("cardNames", "Recorded names")) + "</h2></div>" +
+      '<div class="co-table co-table-compact"><table><thead><tr><th>' +
+      esc(coKey("colName", "Name")) + "</th><th>" + esc(anKey("messagesCol", "Messages")) +
+      "</th><th>" + esc(coKey("colFirst", "First recorded")) + "</th><th>" +
+      esc(coKey("colLast", "Last recorded")) + "</th></tr></thead><tbody>" +
+      (p.names || []).map((n) =>
+        "<tr><td dir=\"auto\">" + esc(n.name || "(" + coKey("unnamed", "unnamed") + ")") +
+          "</td><td class=\"num\">" + anNum(n.messages || 0) + "</td>" +
+          '<td class="date">' + anDate(n.first_seen) + "</td>" +
+          '<td class="date">' + anDate(n.last_seen) + "</td></tr>").join("") +
+      "</tbody></table></div></div>";
+  }
+
+  // Associations: explicitly stored organizations (or, for an organization,
+  // its stored domains and addresses with the editor's remove buttons).
+  html += renderCoAssociationsCard(p);
+
+  // Period comparison: present only for a bounded scope (hidden for the
+  // all-time default, exactly as the analytics workspace).
+  const cmp = p.comparison || {};
+  if (cmp.enabled) {
+    const labels = [
+      ["total", anKey("totalMessages", "Messages")],
+      ["incoming", anKey("incoming", "Incoming")],
+      ["outgoing", anKey("outgoing", "Outgoing")],
+      ["undated", anKey("undated", "Undated")],
+      ["correspondents", anKey("uniqueCorrespondents", "Unique correspondents")],
+      ["domains", anKey("uniqueDomains", "Relevant email domains")],
+    ];
+    html += '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+      esc(anKey("comparisonTitle", "Period comparison")) + "</h2></div>" +
+      '<div class="co-table co-table-compact"><table><thead><tr><th>' +
+      esc(anKey("metric", "Metric")) + "</th><th>" +
+      esc(anKey("periodCurrent", "Current period")) + "</th><th>" +
+      esc(anKey("periodPrevious", "Previous period")) + "</th><th>" +
+      esc(anKey("periodChange", "Change")) + "</th><th>" +
+      esc(anKey("periodChangePct", "Change %")) + "</th></tr></thead><tbody>" +
+      labels.map((pair) => {
+        const ch = (cmp.changes || {})[pair[0]] || {};
+        const pct = ch.percent;
+        return "<tr><td>" + esc(pair[1]) + "</td>" +
+          '<td class="num">' + anNum((cmp.current || {})[pair[0]] || 0) + "</td>" +
+          '<td class="num">' + anNum((cmp.previous || {})[pair[0]] || 0) + "</td>" +
+          '<td class="num">' + ((ch.delta || 0) > 0 ? "+" : "") + anNum(ch.delta || 0) + "</td>" +
+          '<td class="num">' + (pct === null || pct === undefined ? "—" : anPercent(pct, true)) +
+          "</td></tr>";
+      }).join("") +
+      "</tbody></table></div>" +
+      '<div class="co-sub-note">' +
+        esc(anKey("periodCurrent", "Current period") + ": " +
+          (cmp.current_period || []).join(" – ") + " • " +
+          anKey("periodPrevious", "Previous period") + ": " +
+          (cmp.previous_period || []).join(" – ")) + "</div></div>";
+  }
+  html += "</div>";
+
+  // Caveat notes, each in its own line: a figure without its basis is a
+  // figure that invites the wrong conclusion.
+  html += '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("cardNotes", "Basis and limitations")) + "</h2></div>" +
+    '<div class="co-notes">' +
+    notes.map((n) => '<div class="co-note">' + icon("info") + "<span>" + esc(n) + "</span></div>")
+      .join("") + "</div></div>";
+  box.innerHTML = html;
+
+  // Member removal buttons of an open organization profile.
+  box.querySelectorAll("[data-co-remove-member]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const orgId = Number(btn.getAttribute("data-co-org"));
+      const kind = btn.getAttribute("data-co-kind");
+      const value = btn.getAttribute("data-co-value");
+      const res = await api().orgDirectoryDissociate(orgId, kind, value);
+      if (res && res.error_key) { reportError(res); return; }
+      if (res && res.error) { toast(esc(coErrorText(res)), "error"); return; }
+      markContactsStale();
+    });
+  });
+  // The add-member form of an open organization profile.
+  const addBtn = box.querySelector("[data-co-add-member]");
+  if (addBtn) {
+    addBtn.addEventListener("click", async () => {
+      const form = addBtn.closest("[data-co-add-form]");
+      const kindSel = form.querySelector("[data-co-add-kind]");
+      const input = form.querySelector("[data-co-add-value]");
+      const errBox = form.querySelector("[data-co-add-error]");
+      const value = (input.value || "").trim();
+      if (!value) return;
+      const res = await api().orgDirectoryAssociate(
+        Number(addBtn.getAttribute("data-co-org")), kindSel.value, value);
+      if (res && res.error_key) { reportError(res); return; }
+      if (res && res.error) {
+        errBox.textContent = coErrorText(res);
+        errBox.classList.remove("hidden");
+        return;
+      }
+      errBox.classList.add("hidden");
+      markContactsStale();
+    });
+  }
+}
+
+function renderCoAssociationsCard(p) {
+  const id = p.identity || {};
+  const title = id.kind === "org"
+    ? coKey("cardMembers", "Stored members")
+    : coKey("cardAssociations", "Explicitly stored organizations");
+  let html = '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(title) + "</h2></div>";
+  const rows = (p.associations || []).slice();
+  if (!rows.length) {
+    html += '<div class="co-sub-note">' +
+      esc(id.kind === "org"
+        ? coKey("noMembersNote",
+            "No domain or contact is stored for this organization yet. Add one below — nothing is inferred from a domain or a name.")
+        : coKey("noAssociationsNote",
+            "No organization association is stored for this entity. Associations are made by hand in the organization directory; nothing is ever inferred.")) +
+      "</div>";
+  } else {
+    html += '<div class="co-chips">';
+    for (const a of rows) {
+      const label = a.kind === "domain"
+        ? '<span dir="ltr">' + esc(a.value) + "</span>"
+        : '<span dir="ltr">' + esc(a.value) + "</span>";
+      if (id.kind === "org") {
+        const prov = a.is_public_provider
+          ? '<span class="co-badge co-public">' + esc(coKey("sharedProvider", "Shared provider")) + "</span>"
+          : "";
+        html += '<span class="co-member">' + icon(a.kind === "domain" ? "globe" : "user") +
+          label + prov + '<button class="co-chip-x" data-co-remove-member="1"' +
+          ' data-co-org="' + (a.org_id || id.key) + '" data-co-kind="' + a.kind +
+          '" data-co-value="' + esc(a.value) + '" title="' +
+          esc(t("common.remove", "Remove")) + '">' + icon("x") + "</button></span>";
+      } else {
+        html += '<button class="co-chip" data-co-org="' + (a.org_id || "") + '" title="' +
+          esc(coKey("openOrg", "Open organization profile")) + '">' + esc(a.org_name || "") +
+          "</button>";
+      }
+    }
+    html += "</div>";
+    if (id.kind !== "org") {
+      html += '<div class="co-sub-note">' +
+        esc(coKey("associationsNote",
+          "An association may exist through this address or this address's email domain; both are listed once per organization. Only stored associations appear — never an inference from a domain or a name.")) +
+        "</div>";
+    }
+  }
+  if (id.kind === "org") {
+    html += '<div class="co-add-member" data-co-add-form>' +
+      '<select class="select" data-co-add-kind>' +
+        '<option value="contact">' + esc(coKey("kindContact", "Contact")) + "</option>" +
+        '<option value="domain">' + esc(coKey("kindDomain", "Email domain")) + "</option>" +
+      "</select>" +
+      '<input type="text" class="select" data-co-add-value dir="ltr" placeholder="' +
+        esc(coKey("addMemberPlaceholder", "address@example.com or example.com")) + '">' +
+      '<button class="btn btn-primary small" data-co-add-member data-co-org="' + id.key + '">' +
+        esc(t("common.add", "Add")) + "</button>" +
+      '<div class="form-error hidden" data-co-add-error></div>' +
+      '<div class="co-sub-note">' +
+        esc(coKey("addMemberNote",
+          "The account's own addresses and registered aliases can never become members. Removing a member or deleting this organization never deletes a message, a contact or an attachment.")) +
+      "</div></div>";
+  }
+  return html + "</div>";
+}
+
+/* --------------------------------------------------- on-demand sections */
+
+// The timeline reuses the activity payload shape of the analytics workspace
+// (granularity, in/out/drafts buckets, one undated row), drawn with the
+// same chart tooling so a bucket means the same thing in both workspaces.
+function renderCoTimeline(p) {
+  const activity = p.activity || {};
+  const rows = activity.rows || [];
+  const g = p.granularity || "month";
+  const includeDrafts = !!((p.scope || {}).include_drafts);
+  const chart = coChart("coChartTimeline");
+  if (!chart) {
+    $("coChartTimeline").innerHTML = '<div class="an-chart-empty">' +
+      esc(anKey("noChartData", "No data in this scope")) + "</div>";
+    return;
+  }
+  if (!rows.length) {
+    disposeContactsCharts();
+    $("coChartTimeline").innerHTML = '<div class="an-chart-empty">' +
+      esc(anKey("noChartData", "No data in this scope")) + "</div>";
+    return;
+  }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  chart.setOption({
+    color: [pal.primary, pal.success, pal.warning],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      axisPointer: { type: "shadow" },
+      formatter: (params) => {
+        const label = bucketLabel(rows[params[0].dataIndex] ? rows[params[0].dataIndex].bucket : "", g);
+        let out = '<div style="max-width:280px"><b>' + esc(label) + "</b>";
+        params.forEach((pr) => {
+          out += "<br>" + pr.marker + esc(pr.seriesName) + ": " + anNum(pr.value || 0);
+        });
+        const undated = activity.undated || 0;
+        if (undated) out += '<div style="margin-top:4px;color:' + pal.muted + '">' +
+          esc(anKey("undated", "Undated")) + ": " + anNum(undated) + "</div>";
+        return out + "</div>";
+      } }, anTooltip(pal)),
+    legend: { show: true, top: 0, right: fa ? 8 : "auto", left: fa ? "auto" : 8,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    grid: { left: 8, right: 16, top: 34, bottom: 8, containLabel: true },
+    xAxis: { type: "category", inverse: fa, boundaryGap: true,
+      data: rows.map((r) => bucketLabel(r.bucket, g)),
+      axisLabel: Object.assign({}, anAxisLabel(pal), { hideOverlap: true }),
+      axisLine: { lineStyle: { color: pal.border } } },
+    yAxis: [{ type: "value", inverse: fa, position: fa ? "right" : "left",
+      axisLabel: Object.assign({}, anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } }],
+    series: [
+      { name: anKey("incoming", "Incoming"), type: "bar", stack: "co", barMaxWidth: 34,
+        itemStyle: { color: pal.primary, borderRadius: 2 },
+        data: rows.map((r) => r.incoming || 0) },
+      { name: anKey("outgoing", "Outgoing"), type: "bar", stack: "co", barMaxWidth: 34,
+        itemStyle: { color: pal.success, borderRadius: 2 },
+        data: rows.map((r) => r.outgoing || 0) },
+    ].concat(includeDrafts ? [{ name: anKey("drafts", "Drafts"), type: "bar", stack: "co",
+      barMaxWidth: 34, itemStyle: { color: pal.warning, borderRadius: 2 },
+      data: rows.map((r) => r.drafts || 0) }] : []),
+  }, true);
+}
+
+function renderCoSubjects(p) {
+  const rows = p.subjects || [];
+  const box = $("coSubjects");
+  if (!rows.length) {
+    box.innerHTML = '<div class="an-chart-empty">' +
+      esc(coKey("noSubjects", "No recorded subject in this scope.")) + "</div>";
+    return;
+  }
+  box.innerHTML = '<div class="co-table"><table><thead><tr><th>' +
+    esc(coKey("colSubjectLiteral", "Subject (first recorded literal)")) + "</th><th>" +
+    esc(coKey("colSubjectKey", "Subject (normalized key)")) + "</th><th>" +
+    esc(anKey("messagesCol", "Messages")) + "</th></tr></thead><tbody>" +
+    rows.map((r) =>
+      '<tr data-co-subject="' + esc(r.subject_key || "") + '" tabindex="0">' +
+      '<td dir="auto">' + esc(r.subject || "") + "</td>" +
+      '<td class="muted" dir="ltr">' + esc(r.subject_key || "") + "</td>" +
+      '<td class="num">' + anNum(r.messages || 0) + "</td></tr>").join("") +
+    "</tbody></table></div>" +
+    '<div class="co-sub-note">' +
+      esc(coKey("subjectsNote",
+        "Ranked by the normalized subject (lower-cased, trimmed); the shown text is the alphabetically first recorded literal. Subject similarity never forms a conversation — click a row to list its messages.")) +
+    "</div>";
+}
+
+function renderCoConversations(p) {
+  const threads = p.threads || {};
+  const conv = threads.conversations || {};
+  const top = threads.top || [];
+  const box = $("coConversations");
+  const kv = (label, value) =>
+    '<div><span class="co-kv-label">' + esc(label) +
+    '</span><span class="co-kv-value">' + value + "</span></div>";
+  let html = '<div class="an-charts">' +
+    '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(anKey("conversationsTitle", "Conversations")) + "</h2></div>" +
+    '<div class="co-kv">' +
+    kv(coKey("convLinked", "Messages with recorded linkage"), anNum(conv.linked || 0)) +
+    kv(coKey("convConversations", "Conversations"), anNum(conv.conversations || 0)) +
+    kv(coKey("convSingletons", "Single-message threads"), anNum(conv.singletons || 0)) +
+    kv(coKey("convAvgSize", "Average size"), anNum(conv.avg_size || 0)) +
+    kv(coKey("convAvgParticipants", "Average participants"), anNum(conv.avg_participants || 0)) +
+    kv(coKey("convIncomingOnly", "No outgoing participation"), anNum(conv.incoming_only || 0)) +
+    "</div></div>";
+  if (top.length) {
+    html += '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head">' +
+      '<h2 class="an-chart-title">' + esc(coKey("topConversations", "Largest conversations")) +
+      "</h2></div>" +
+      '<div class="co-table"><table><thead><tr><th>' +
+      esc(coKey("colSubject", "Subject")) + "</th><th>" +
+      esc(anKey("messagesCol", "Messages")) + "</th><th>" +
+      esc(coKey("colSpan", "Span")) + "</th><th>" +
+      esc(coKey("colConvFirst", "First")) + "</th><th>" +
+      esc(coKey("colConvLast", "Last")) + "</th></tr></thead><tbody>" +
+      top.map((c) =>
+        '<tr data-co-thread="' + esc(c.root || "") + '" tabindex="0">' +
+        '<td dir="auto">' + esc(c.subject || "(" + coKey("noSubject", "no subject") + ")") +
+          "</td><td class=\"num\">" + anNum(c.messages || 0) + "</td>" +
+        '<td class="date">' + esc(anDate(c.first_date) + " – " + anDate(c.last_date)) + "</td>" +
+        '<td class="date">' + anDate(c.first_date) + "</td>" +
+        '<td class="date">' + anDate(c.last_date) + "</td></tr>").join("") +
+      "</tbody></table></div></div>";
+  }
+  html += "</div>" +
+    '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("cardBasis", "Basis")) + "</h2></div>" +
+    '<div class="co-notes"><div class="co-note">' + icon("info") + "<span>" +
+    esc(coKey("convNote",
+      "Conversations are reconstructed only from the recorded Message-ID, In-Reply-To and References headers — never from subject similarity. A contested identifier forms no conversation; messages without recorded linkage are reported apart.")) +
+    "</span></div></div></div>";
+  box.innerHTML = html;
+}
+
+function renderCoResponses(p) {
+  const replies = (p.threads || {}).replies || {};
+  const box = $("coResponses");
+  const kv = (label, value) =>
+    '<div><span class="co-kv-label">' + esc(label) +
+    '</span><span class="co-kv-value">' + value + "</span></div>";
+  const dur = (v) => v === null || v === undefined ? "—" : anDuration(v);
+  const statRow = (label, stat) =>
+    "<tr><td>" + esc(label) + "</td>" +
+    '<td class="num">' + anNum(stat.sample || 0) + "</td>" +
+    '<td class="num">' + dur(stat.median_seconds) + "</td>" +
+    '<td class="num">' + dur(stat.mean_seconds) + "</td>" +
+    '<td class="num">' + dur(stat.p90_seconds) + "</td></tr>";
+  // The pairing is the analytics pairing over this entity's scope, with the
+  // responder attributed to the entity; a reply from any other participant
+  // is counted apart and never adopted as the entity's response time.
+  const excl = replies.exclusions || {};
+  const outside = excl.responder_outside_entity || 0;
+  let html = '<div class="an-charts">' +
+    '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(anKey("responseTimesTitle", "Response times")) + "</h2></div>" +
+    '<div class="co-kv">' +
+    kv(coKey("respPairs", "Verified response pairs"), anNum(replies.pairs || 0)) +
+    kv(coKey("respYours", "Your replies"), anNum(replies.your_pairs || 0)) +
+    kv(coKey("respTheirs", "Entity replies"), anNum(replies.their_pairs || 0)) +
+    kv(coKey("respOutside", "Replies from outside the entity"),
+      anNum(outside) + (outside ? " " + esc(coKey("respOutsideNote", "(counted apart)")) : "")) +
+    "</div></div>" +
+    '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("respBySide", "Response times by side")) + "</h2></div>" +
+    '<div class="co-table co-table-compact"><table><thead><tr><th>' +
+    esc(anKey("metric", "Metric")) + "</th><th>" +
+    esc(coKey("colSample", "Sample")) + "</th><th>" +
+    esc(coKey("colMedian", "Median")) + "</th><th>" +
+    esc(coKey("colMean", "Mean")) + "</th><th>" +
+    esc(coKey("colP90", "90th percentile")) + "</th></tr></thead><tbody>" +
+    statRow(coKey("respAll", "All pairs"),
+      { sample: (replies.samples || {}).all || 0,
+        median_seconds: (replies.median_seconds || {}).all,
+        mean_seconds: replies.mean_seconds, p90_seconds: (replies.p90_seconds || {}).all }) +
+    statRow(coKey("respYours", "Your replies"),
+      { sample: (replies.samples || {}).yours || 0,
+        median_seconds: (replies.median_seconds || {}).yours,
+        mean_seconds: replies.your_mean_seconds,
+        p90_seconds: (replies.p90_seconds || {}).yours }) +
+    statRow(coKey("respTheirs", "Entity replies"),
+      { sample: (replies.samples || {}).theirs || 0,
+        median_seconds: (replies.median_seconds || {}).theirs,
+        mean_seconds: replies.their_mean_seconds,
+        p90_seconds: (replies.p90_seconds || {}).theirs }) +
+    "</tbody></table></div></div>" +
+    '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("respCoverage", "Coverage")) + "</h2></div>" +
+    '<div class="co-kv">' +
+    kv(coKey("respEligible", "Eligible sources"),
+      anNum(((replies.eligible_sources || {}).all) || 0)) +
+    kv(coKey("respEligibleYours", "Your eligible"),
+       anNum(((replies.eligible_sources || {}).yours) || 0)) +
+    kv(coKey("respEligibleTheirs", "Entity eligible"),
+       anNum(((replies.eligible_sources || {}).theirs) || 0)) +
+    kv(coKey("respUnmatched", "Unmatched sources"),
+      anNum(((replies.unmatched || {}).all) || 0)) +
+    "</div></div></div>" +
+    '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("cardBasis", "Basis")) + "</h2></div>" +
+    '<div class="co-notes">' +
+    '<div class="co-note">' + icon("info") + "<span>" +
+      esc(coKey("respNote1",
+        "The pairing reuses the verified response analytics of the analytics workspace over this entity's scope. A response is attributable to the entity only when its sender belongs to the entity (or is the account); a reply from any other participant is counted apart, never adopted as the entity's response time.")) +
+      "</span></div>" +
+    '<div class="co-note">' + icon("info") + "<span>" +
+      esc(coKey("respNote2",
+        "An unmatched source is NOT confirmed unanswered — the reply may exist outside this archive or without recorded headers. Sample sizes are always reported next to the statistics; the figures describe the sample, never an average of medians.")) +
+      "</span></div></div></div>";
+  box.innerHTML = html;
+}
+
+function renderCoAttachments(p) {
+  const det = p.attachments_detail || {};
+  const ov = det.overview || {};
+  const phys = det.physical_volume || null;
+  const largest = det.largest || [];
+  const box = $("coAttachments");
+  const kv = (label, value) =>
+    '<div><span class="co-kv-label">' + esc(label) +
+    '</span><span class="co-kv-value">' + value + "</span></div>";
+  let html = '<div class="an-charts">' +
+    '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("attSummary", "Recorded attachment metadata")) + "</h2></div>" +
+    '<div class="co-kv">' +
+    kv(coKey("attRecords", "Attachment records"), anNum(ov.records || 0)) +
+    kv(coKey("attMessages", "Messages with attachments"),
+      anNum(ov.messages_with_attachments || 0)) +
+    kv(coKey("attMetadataVolume", "Known metadata volume"),
+      anBytes(ov.known_metadata_bytes || 0)) +
+    kv(coKey("attPayloadVolume", "Available payload volume"),
+      phys ? anBytes(phys.available_bytes || 0) : "—") +
+    kv(coKey("attPayloadFiles", "Available payload files"),
+      phys ? anNum(phys.available_files || 0) +
+        " / " + anNum(ov.unique_physical_files || 0) : "—") +
+    "</div></div></div>";
+  if (largest && largest.length) {
+    html += '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head">' +
+      '<h2 class="an-chart-title">' + esc(anKey("attLargestTitle", "Largest attachments")) +
+      "</h2></div>" +
+      '<div class="co-table"><table><thead><tr><th>' +
+      esc(coKey("colFile", "File")) + "</th><th>" +
+      esc(coKey("colSize", "Size")) + "</th><th>" +
+      esc(coKey("colType", "Type")) + "</th><th>" +
+      esc(coKey("colMessage", "Message")) + "</th></tr></thead><tbody>" +
+      largest.map((a) =>
+        "<tr" + (a.message_id ? ' data-co-message="' + a.message_id + '"' : "") +
+          ' tabindex="0"><td dir="ltr">' + esc(a.filename || a.filename_safe || "") +
+          "</td><td class=\"num\">" + anBytes(a.size || 0) + "</td>" +
+          '<td dir="ltr">' + esc(a.mime_type || "") + "</td>" +
+          '<td dir="auto">' + esc(a.subject || "") + "</td></tr>").join("") +
+      "</tbody></table></div></div>";
+  }
+  html += '<div class="card an-chart-card an-chart-wide"><div class="an-chart-head"><h2 class="an-chart-title">' +
+    esc(coKey("cardBasis", "Basis")) + "</h2></div>" +
+    '<div class="co-notes"><div class="co-note">' + icon("info") + "<span>" +
+    esc(coKey("attNote",
+      "Attachment figures are recorded METADATA (filename, declared size, MIME type, recorded payload path). The available volume checks the existence of the recorded files only — no file is opened, hashed or read. Logical records and unique physical files are reported apart; intentionally undownloaded attachments carry no payload path by design.")) +
+    "</span></div></div></div>";
+  box.innerHTML = html;
+}
+
+/* --------------------------------------------- thread-metadata panel */
+
+// The conversations and responses sections need the thread metadata; while
+// the extraction has not run (or was cancelled), the panel states why the
+// figures are withheld and offers the one-time, resumable read.
+function renderCoThreadsPanel(p) {
+  const co = coState();
+  const panel = $("coThreadsPanel");
+  if (!panel) return;
+  const threads = p.threads || {};
+  const active = co.section || "overview";
+  const needs = active === "conversations" || active === "responses";
+  if (!needs || threads.available) { panel.classList.add("hidden"); return; }
+  // Pick up an extraction already in flight (started from the analytics
+  // workspace) so the panel shows live progress instead of a stale button.
+  if (!co.threadsPoll && (!co.threads || !co.threads.running)) pollCoThreads();
+  panel.classList.remove("hidden");
+  $("coThreadsNote").textContent = coKey("threadsNote",
+    "The conversations and response-time figures of this profile need the thread metadata of the archive, read once from the stored EML headers. The read is resumable: closing or cancelling it picks up where it stopped.");
+  const s = co.threads;
+  const running = !!(s && s.running);
+  $("coThreadsRun").classList.toggle("hidden", running);
+  $("coThreadsCancel").classList.toggle("hidden", !running);
+  const prog = $("coThreadsProgress");
+  if (running && s) {
+    prog.classList.remove("hidden");
+    const pending = s.pending || 0;
+    const done = Math.max(0, (s.total || 0) - pending);
+    const pct = s.total ? Math.round(100 * done / s.total) : 0;
+    $("coThreadsFill").style.width = pct + "%";
+    $("coThreadsCount").textContent = coKey("threadsCount", "{done} of {total}")
+      .replace("{done}", anNum(done)).replace("{total}", anNum(s.total || 0));
+  } else {
+    prog.classList.add("hidden");
+  }
+}
+
+async function pollCoThreads() {
+  const co = coState();
+  let s = null;
+  try { s = await api().threadsStatus(); } catch (e) { s = null; }
+  if (!s || s.error_key) { co.threadsPoll = setTimeout(pollCoThreads, 3000); return; }
+  const wasRunning = co.threads && co.threads.running;
+  co.threads = s;
+  if (s.running) {
+    if (state.view === "contacts" && co.payload) renderCoThreadsPanel(co.payload);
+    co.threadsPoll = setTimeout(pollCoThreads, 700);
+    return;
+  }
+  co.threadsPoll = null;
+  if (wasRunning && state.view === "contacts") {
+    // The run just ended: reload so the withheld figures appear — or, when
+    // cancelled, stay withheld with their remaining count stated.
+    loadContactsProfile(co.payload ? co.payload.sections : ["overview"]);
+  } else if (state.view === "contacts" && co.payload) {
+    renderCoThreadsPanel(co.payload);
+  }
+}
+
+/* ------------------------------------------------------------- drill-down
+ *
+ * Reuses the analytics drill channel verbatim: the archive's drill bar,
+ * filter overrides and its cleanup are shared infrastructure; the drill
+ * opened from a profile simply returns to this workspace.
+ */
+
+function contactsDrill(extra, labelKey, labelParam) {
+  const co = coState();
+  const drill = (co.payload && co.payload.identity && co.payload.identity.drill) || {};
+  const filters = {};
+  // The workspace reports the all-time, drafts-excluded scope; the drilled
+  // message list reconciles with the figure it was opened from.
+  filters.exclude_drafts = true;
+  Object.keys(drill).forEach((k) => { filters[k] = drill[k]; });
+  Object.keys(extra || {}).forEach((k) => { filters[k] = extra[k]; });
+  if (!state.analytics) anState();      // the drill channel lives on the analytics state
+  state.analytics.drill = { filters, labelKey, labelParam: labelParam || "",
+                            back: "contacts" };
+  resetArchiveControls();
+  show("archive");
+  loadFolders();
+  loadMessages();
+  renderDetailEmpty();
+  renderDrillBar();
+}
+
+/* ------------------------------------------------------------- export */
+
+async function onContactsExport() {
+  if (state.busy) return;
+  const co = coState();
+  if (!co.profile) return;
+  const account = activeAccount();
+  if (!account) { errorModal({ error_key: "accounts.none" }); return; }
+  state.busy = true;
+  try {
+    const res = await api().contactsExport(JSON.stringify(coProfileBody(null)));
+    if (!res) return;                   // the save dialog was cancelled
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("export.created", "Report created.")) + "<br>" + esc(res.path), "success");
+  } finally { state.busy = false; }
+}
+
+/* ---------------------------------------------------- organization editor
+ *
+ * The single place organizations are created, renamed, deleted and given
+ * (or relieved of) members. Every action is a local table row: no message,
+ * contact or attachment is ever touched, and deleting an organization only
+ * removes its association rows.
+ */
+
+function openOrgEditor(profile) {
+  const co = coState();
+  // The editor works on the directory payload when opened from the
+  // directory (profile null, org passed by id) or on the open profile.
+  let org = null;
+  if (profile && profile.identity && profile.identity.kind === "org") {
+    org = { id: profile.identity.key, name: profile.identity.name || "",
+            note: profile.identity.note || "" };
+  } else if (profile && profile.id) {
+    org = profile;
+  }
+  const isNew = !org;
+  const name = org ? org.name : "";
+  const note = org ? (org.note || "") : "";
+  const titleKey = isNew ? "orgEditorTitleNew" : "orgEditorTitleEdit";
+  const idAttr = org ? org.id : "";
+  showModal(coKey(titleKey, isNew ? "New organization" : "Edit organization"),
+    '<div class="org-editor">' +
+      '<label class="field"><span>' + esc(coKey("orgName", "Name")) + "</span>" +
+        '<input type="text" id="orgEdName" class="select" value="' + esc(name) +
+        '" placeholder="' + esc(coKey("orgNamePlaceholder", "e.g. Globex Corp")) + '"></label>' +
+      '<label class="field"><span>' + esc(coKey("orgNote", "Note (optional)")) + "</span>" +
+        '<input type="text" id="orgEdNote" class="select" value="' + esc(note) + '"></label>' +
+      '<div id="orgEdError" class="form-error hidden"></div>' +
+      '<p class="form-note">' + esc(coKey("orgEditorNote",
+        "An organization exists only as the domains and addresses stored here. Nothing is inferred from a domain, a display name or an address pattern, and no public-provider domain is ever auto-associated.")) +
+      "</p>" +
+    "</div>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: !isNew },
+      isNew
+        ? { label: coKey("orgCreate", "Create"), primary: true, keepOpen: true,
+            onClick: async () => {
+              const res = await api().orgDirectoryCreate(
+                $("orgEdName").value.trim(), $("orgEdNote").value.trim());
+              if (res && res.error_key) { reportError(res); return; }
+              if (res && res.error) {
+                const err = $("orgEdError");
+                err.textContent = coErrorText(res);
+                err.classList.remove("hidden");
+                return;
+              }
+              hideModal();
+              markContactsStale();
+              if (res && res.id) openContactProfile("org", res.id);
+            } }
+        : { label: t("common.save", "Save"), primary: true, keepOpen: true,
+            onClick: async () => {
+              const res = await api().orgDirectoryUpdate(idAttr,
+                $("orgEdName").value.trim(), $("orgEdNote").value.trim());
+              if (res && res.error_key) { reportError(res); return; }
+              if (res && res.error) {
+                const err = $("orgEdError");
+                err.textContent = coErrorText(res);
+                err.classList.remove("hidden");
+                return;
+              }
+              hideModal();
+              markContactsStale();
+            } },
+    ].concat(!isNew && org ? [
+      { label: t("common.delete", "Delete"), danger: true, onClick: () => {
+        showModal(t("common.delete", "Delete"),
+          '<p>' + esc(coKey("orgDeleteConfirm",
+            "Delete this organization and only its local association rows? Archived messages, contacts and attachment records are never touched; the correspondence of the former members stays fully intact.")) + "</p>",
+          [
+            { label: t("common.cancel", "Cancel"), primary: true },
+            { label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+              const res = await api().orgDirectoryDelete(idAttr);
+              if (res && res.error_key) { reportError(res); return; }
+              markContactsStale();
+              if (co.profile && String(co.profile.key) === String(idAttr)) {
+                co.profile = null;
+                co.payload = null;
+                syncContactsToolbar();
+                $("coProfilePane").classList.add("hidden");
+                $("coDirectoryPane").classList.remove("hidden");
+              }
+            } } ]);
+      } } ] : []));
+}
+
+/* ------------------------------------------------------------- charts */
+
+function coChart(id) {
+  const co = coState();
+  const dom = $(id);
+  if (!dom || !window.echarts) return null;
+  let chart = co.charts[id];
+  if (chart && chart.isDisposed()) { delete co.charts[id]; chart = null; }
+  if (!chart) {
+    dom.innerHTML = "";
+    chart = window.echarts.init(dom, null, { renderer: "canvas" });
+    co.charts[id] = chart;
+  }
+  return chart;
+}
+
+function disposeContactsCharts() {
+  const co = state.contacts;
+  if (!co) return;
+  for (const id of Object.keys(co.charts)) {
+    const chart = co.charts[id];
+    if (chart && !chart.isDisposed()) chart.dispose();
+  }
+  co.charts = {};
+}
+
+function coResizeCharts() {
+  const co = state.contacts;
+  if (!co) return;
+  for (const id of Object.keys(co.charts)) {
+    const chart = co.charts[id];
+    if (chart && !chart.isDisposed()) chart.resize();
   }
 }
 
@@ -6120,6 +7504,194 @@ function bindAnalytics() {
     const id = anState().attRowDrills[row.getAttribute("data-did")];
     if (id) analyticsDrill({ message_ids: [id] }, "drillAttMessage");
   });
+}
+
+function bindContacts() {
+  // Entity tabs.
+  document.querySelectorAll("[data-co-entity]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const co = coState();
+      co.entity = btn.getAttribute("data-co-entity");
+      co.page = 1;
+      co.orgId = "any";
+      loadContactsDirectory();
+    });
+  });
+  $("coSearch").addEventListener("input", (e) => {
+    const co = coState();
+    co.query = e.target.value || "";
+    co.page = 1;
+    loadContactsDirectory();
+  });
+  $("coSort").addEventListener("change", (e) => {
+    coState().sort = e.target.value;
+    loadContactsDirectory();
+  });
+  $("coOrg").addEventListener("change", (e) => {
+    coState().orgId = e.target.value;
+    coState().page = 1;
+    loadContactsDirectory();
+  });
+  $("coPage").addEventListener("change", (e) => {
+    coState().pageSize = Number(e.target.value) || 25;
+    coState().page = 1;
+    loadContactsDirectory();
+  });
+  // The inactivity threshold is a stored setting: the classification is
+  // recomputed on demand from the recorded dates, so a new threshold
+  // applies from the next directory or profile request.
+  $("coInactive").addEventListener("change", async (e) => {
+    const res = await api().setContactInactiveDays(Number(e.target.value) || 90);
+    if (res && res.error_key) { reportError(res, { toast: true }); return; }
+    coState().inactive = Number(e.target.value) || 90;
+    state.contactInactiveDays = coState().inactive;
+    markContactsStale();
+  });
+  $("coNewOrg").addEventListener("click", () => openOrgEditor(null));
+  $("coExport").addEventListener("click", onContactsExport);
+  $("coBack").addEventListener("click", closeContactProfile);
+  $("coThreadsRun").addEventListener("click", async () => {
+    const res = await api().threadsExtract();
+    if (!res || res.error_key) { if (res) reportError(res); return; }
+    pollCoThreads();
+  });
+  $("coThreadsCancel").addEventListener("click", () => api().threadsCancel());
+  document.querySelectorAll("[data-co-tab]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      setContactsSection(btn.getAttribute("data-co-tab")));
+  });
+  // The save-image button of the timeline chart (PNG export of the one
+  // chart of the profile, through the shared backend helper).
+  document.querySelectorAll("[data-co-chart]").forEach((btn) => {
+    btn.addEventListener("click", () => saveContactsImage(btn.getAttribute("data-co-chart")));
+  });
+  window.addEventListener("resize", () => {
+    if (state.view === "contacts") coResizeCharts();
+  });
+  // Directory rows, org chips and pagination share one delegated handler
+  // per container: the rows are re-rendered on every page, so per-row
+  // bindings would need to be rebuilt each time.
+  $("coTable").addEventListener("click", (e) => {
+    const edit = e.target.closest("[data-co-edit]");
+    if (edit) {
+      e.stopPropagation();
+      const orgs = coState().organizations || [];
+      const org = orgs.find((o) => String(o.id) === String(edit.getAttribute("data-co-edit")));
+      openOrgEditor(org || { id: edit.getAttribute("data-co-edit"), name: "", note: "" });
+      return;
+    }
+    const del = e.target.closest("[data-co-delete]");
+    if (del) {
+      e.stopPropagation();
+      const co = coState();
+      const orgs = co.organizations || [];
+      const org = orgs.find((o) => String(o.id) === String(del.getAttribute("data-co-delete")));
+      const name = org ? org.name : "";
+      showModal(t("common.delete", "Delete"),
+        "<p>" + esc(coKey("orgDeleteConfirm",
+          "Delete this organization and only its local association rows? Archived messages, contacts and attachment records are never touched; the correspondence of the former members stays fully intact.")) +
+          (name ? " <b>" + esc(name) + "</b>" : "") + "</p>",
+        [
+          { label: t("common.cancel", "Cancel"), primary: true },
+          { label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+            const res = await api().orgDirectoryDelete(del.getAttribute("data-co-delete"));
+            if (res && res.error_key) { reportError(res); return; }
+            markContactsStale();
+          } } ]);
+      return;
+    }
+    const chip = e.target.closest("[data-co-org]");
+    if (chip) {
+      e.stopPropagation();
+      const oid = chip.getAttribute("data-co-org");
+      if (oid) openContactProfile("org", oid);
+      return;
+    }
+    const row = e.target.closest("[data-co-row]");
+    if (row) {
+      openContactProfile(row.getAttribute("data-co-row"), row.getAttribute("data-key"));
+      return;
+    }
+  });
+  $("coTable").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest("[data-co-row]");
+    if (row) {
+      e.preventDefault();
+      openContactProfile(row.getAttribute("data-co-row"), row.getAttribute("data-key"));
+    }
+  });
+  $("coPagination").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-co-page]");
+    if (!btn || btn.disabled) return;
+    const co = coState();
+    const pages = Math.max(1, Math.ceil((co.total || 0) / (co.pageSize || 25)));
+    if (btn.getAttribute("data-co-page") === "prev") co.page = Math.max(1, co.page - 1);
+    else co.page = Math.min(pages, co.page + 1);
+    loadContactsDirectory();
+  });
+  // KPI cards drill into the archive through the shared channel.
+  $("coKpis").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-co-kpi]");
+    if (!card || !card.getAttribute("data-co-kpi")) return;
+    const id = card.getAttribute("data-co-kpi");
+    const extra = {
+      total: {}, incoming: { direction: "incoming" },
+      outgoing: { direction: "outgoing" }, undated: { undated: true },
+      attachments: { has_attachment: true },
+    }[id];
+    if (!extra) return;
+    const label = {
+      total: coKey("kpiDrillTotal", "Messages of this entity"),
+      incoming: coKey("kpiDrillIncoming", "Incoming messages of this entity"),
+      outgoing: coKey("kpiDrillOutgoing", "Outgoing messages of this entity"),
+      undated: coKey("kpiDrillUndated", "Undated messages of this entity"),
+      attachments: coKey("kpiDrillAttachments", "Messages of this entity with attachments"),
+    }[id];
+    contactsDrill(extra, "drillEntity", coIdentityTitle(coState().payload || {}));
+  });
+  // Row drills of the on-demand sections: one subject ranking entry, one
+  // conversation and one attachment record.
+  $("coSubjects").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-co-subject]");
+    if (!row) return;
+    contactsDrill({ subject_norm: row.getAttribute("data-co-subject") },
+      "drillSubject", row.getAttribute("data-co-subject"));
+  });
+  $("coConversations").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-co-thread]");
+    if (!row) return;
+    contactsDrill({ thread_root: row.getAttribute("data-co-thread") },
+      "drillConversation", "");
+  });
+  $("coAttachments").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-co-message]");
+    if (!row) return;
+    const id = Number(row.getAttribute("data-co-message"));
+    if (id) openMessage(id);
+  });
+}
+
+// PNG export of one profile chart through the shared backend helper.
+async function saveContactsImage(key) {
+  const co = coState();
+  const entry = { timeline: { id: "coChartTimeline", name: "contacts-activity" } }[key];
+  const chart = entry && co.charts[entry.id];
+  if (!chart || chart.isDisposed()) {
+    toast("<div>" + esc(anKey("noChart", "Nothing to save yet.")) + "</div>", "error");
+    return;
+  }
+  try {
+    const dataUrl = chart.getDataURL({ type: "png", pixelRatio: 2,
+      backgroundColor: anPalette().surface });
+    const res = await api().saveChartDataUrl(dataUrl, entry.name);
+    if (!res) return;
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("common.savedToFile", "Saved to:")) + "<br>" + esc(res.path), "success");
+  } catch (e) {
+    toast("<div>" + esc(anKey("invalidImage", "The chart image could not be saved.")) +
+      "</div>", "error");
+  }
 }
 
 /* ----------------------------------------------------------------- settings */
@@ -7092,6 +8664,7 @@ function requestExit() {
 function bindOnce() {
   $("navArchive").addEventListener("click", goArchive);
   $("navAnalytics").addEventListener("click", goAnalytics);
+  $("navContacts").addEventListener("click", goContacts);
   $("navSync").addEventListener("click", () => { show("sync"); renderSyncScreen(); });
   $("navHealth").addEventListener("click", goHealth);
   $("navSettings").addEventListener("click", () => { show("settings"); loadSettingsForms(); });
@@ -7129,6 +8702,7 @@ function bindOnce() {
   bindAppPasswordForms();
   bindSearchAndFilters();
   bindAnalytics();
+  bindContacts();
 }
 
 async function chooseLanguage(lang) {
@@ -7150,6 +8724,9 @@ async function bootstrap() {
   state.activeAccountId = initial.active_account_id;
   state.lockEnabled = !!initial.lock_enabled;
   state.languageChosen = !!initial.language;
+  // The inactivity threshold of the Contacts workspace is a stored setting;
+  // the toolbar select mirrors it before the workspace is first opened.
+  state.contactInactiveDays = Number(initial.contact_inactive_days) || 90;
   window.__maildaanVersion = initial.version || "";
   state.pendingUpdateVersion = initial.pending_update_version || null;
   applyTheme(state.theme);

@@ -206,6 +206,43 @@ CREATE TABLE IF NOT EXISTS saved_searches (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_searches_name
     ON saved_searches(name_norm);
+
+-- Contact & Organization Intelligence (Package 07): explicitly associated
+-- organizations. Unlike the sync-derived 'organizations' table (one row per
+-- observed email domain, auto-filled at synchronization time), every row
+-- here exists because the user created it and explicitly associated contact
+-- addresses and/or email domains with it. Nothing is ever inferred from a
+-- domain: an email domain is a classification hint, never a verified legal
+-- entity. Purely local: never synchronized, and scoped to this one account
+-- database. ON DELETE CASCADE removes only the local associations — never an
+-- archived message, a contact row or an attachment.
+CREATE TABLE IF NOT EXISTS org_directory (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_org_directory_name
+    ON org_directory(name_norm);
+CREATE TABLE IF NOT EXISTS org_directory_domains (
+    org_id INTEGER NOT NULL REFERENCES org_directory(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT,
+    PRIMARY KEY (org_id, domain)
+);
+CREATE INDEX IF NOT EXISTS idx_org_directory_domains ON org_directory_domains(domain);
+CREATE TABLE IF NOT EXISTS org_directory_contacts (
+    org_id INTEGER NOT NULL REFERENCES org_directory(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT,
+    PRIMARY KEY (org_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_org_directory_contacts
+    ON org_directory_contacts(email);
 """
 
 # FTS5 full-text index over the normalized search representation of every
@@ -1031,10 +1068,12 @@ class ArchiveDB:
         # set behind one analytics number and are never set by the ordinary
         # archive controls. Direction-aware predicates need the account's own
         # addresses to reuse the report direction definition.
+        has_entity = ("entity_emails" in filters
+                      or "entity_domains" in filters)
         if (filters.get("direction") or filters.get("contact_email") or
                 filters.get("external_participants") or
                 filters.get("participant_domain") or
-                filters.get("exclude_drafts")):
+                filters.get("exclude_drafts") or has_entity):
             if own_addresses is None:
                 raise ValueError(
                     "analytics drill-down filters require the account's "
@@ -1079,7 +1118,38 @@ class ArchiveDB:
                     f"{self._domain_of('r.email')} = ? AND "
                     f"lower(r.email) NOT IN ({marks})))")
                 params += [domain] + own + expr_params + [domain] + own
+            if has_entity:
+                # One explicitly defined organization (or an ad-hoc entity
+                # set): exactly the messages an entity profile counts, so a
+                # profile number and its drilled message list reconcile.
+                # Reuses the participant definition of the entity scope:
+                # sender-side membership any direction, recipient-side
+                # membership only on messages the account actually sent.
+                emails = [str(x).strip().lower() for x in
+                          filters.get("entity_emails") or [] if str(x).strip()]
+                domains = [str(x).strip().lower() for x in
+                           filters.get("entity_domains") or []
+                           if str(x).strip()]
+                if emails or domains:
+                    entity_clause, entity_p = self._entity_where(
+                        a, expr, expr_params, own, emails, domains)
+                    clauses.append(entity_clause)
+                    params += entity_p
+                else:
+                    # An explicitly empty entity set (a freshly created
+                    # organization with no stored association yet) matches
+                    # nothing — never the whole archive.
+                    clauses.append("0")
         # Dateless predicates: neither needs the account's own addresses.
+        if filters.get("subject_norm"):
+            # One recurring-subject ranking entry of a Contact & Organization
+            # profile: the same normalization the ranking uses
+            # (lower(trim(subject))), so the drilled message list is exactly
+            # the set behind the ranking row. Subject similarity never forms
+            # a conversation here — this is a free-text predicate on the
+            # recorded subject, nothing more.
+            clauses.append(f"lower(trim(COALESCE({a}.subject, ''))) = ?")
+            params.append(str(filters["subject_norm"]).strip().lower())
         if filters.get("undated"):
             # Exactly the messages the analytics KPIs count as undated: no
             # parseable stored date (date_ts is written together with the
@@ -2166,6 +2236,95 @@ class ArchiveDB:
                 "SELECT 1 FROM recipients r WHERE r.message_id = m.id AND "
                 f"{self._domain_of('r.email')} = ?))")
 
+    def _entity_where(self, alias, expr, expr_params, own, emails, domains):
+        """Exact participant predicate of one entity set for a messages alias.
+
+        Shared by populate_analytics_scope (entity profiles) and
+        _build_where (drill-downs), so a profile count and its drilled
+        message list are always the same message set. Sender-side
+        membership matches in any direction; recipient-side membership only
+        on messages the account actually sent (the shared participant
+        definition). The account's own addresses are never entity members
+        of a domain.
+        """
+        a = alias
+        marks_own = ",".join("?" * len(own)) if own else ""
+        conds, params = [], []
+        sender_parts = []
+        if emails:
+            sender_parts.append(f"lower({a}.sender_email) IN "
+                                f"({','.join('?' * len(emails))})")
+            params += list(emails)
+        if domains:
+            dmarks = ",".join("?" * len(domains))
+            part = (f"{self._domain_of(a + '.sender_email')} IN ({dmarks})")
+            params += list(domains)
+            if own:
+                part += f" AND lower({a}.sender_email) NOT IN ({marks_own})"
+                params += list(own)
+            sender_parts.append("(" + part + ")")
+        conds.append("(" + " OR ".join(sender_parts) + ")")
+        recip_parts, recip_params = [], []
+        if emails:
+            recip_parts.append(
+                "EXISTS (SELECT 1 FROM recipients r WHERE r.message_id="
+                f"{a}.id AND lower(r.email) IN "
+                f"({','.join('?' * len(emails))}))")
+            recip_params += list(emails)
+        if domains:
+            dmarks = ",".join("?" * len(domains))
+            part = ("EXISTS (SELECT 1 FROM recipients r WHERE r.message_id="
+                    f"{a}.id AND {self._domain_of('r.email')} IN ({dmarks})")
+            recip_params += list(domains)
+            if own:
+                part += f" AND lower(r.email) NOT IN ({marks_own})"
+                recip_params += list(own)
+            recip_parts.append(part + ")")
+        params += list(expr_params) + recip_params
+        conds.append(f"(({expr}) = 'outgoing' AND "
+                     + " OR ".join(recip_parts) + ")")
+        return "(" + " OR ".join(conds) + ")", params
+
+    def _entity_scope_clauses(self, scope, own_addresses=()):
+        """Exact participant predicates of one Contact & Organization entity.
+
+        Three shapes are supported, all sharing the participant definition of
+        the analytics workspace (sender side: any direction; recipient side:
+        only messages the account actually sent), so a message belongs to an
+        entity exactly once no matter how many of its participants match:
+
+        * ``contact_email`` — one contact address: the message is from the
+          contact, or the account sent it to the contact.
+        * ``entity_emails`` — a set of contact addresses (an organization's
+          explicitly associated contacts).
+        * ``entity_domains`` — a set of email domains (an organization's
+          explicitly associated domains); the account's own addresses never
+          count as entity members of a domain.
+
+        Returns (clauses, params); empty when the scope carries no entity.
+        A scope that carries an entity key but resolved to no member (a
+        freshly created organization with no stored association yet) yields
+        a never-matching clause: the entity owns no message, which must
+        never widen into the whole archive.
+        """
+        own = [str(x).strip().lower() for x in (own_addresses or []) if x]
+        expr, expr_params = self._direction_expr(own)
+        email = str(scope.get("contact_email") or "").strip().lower()
+        emails = [str(x).strip().lower() for x in
+                  (scope.get("entity_emails") or []) if str(x).strip()]
+        domains = [str(x).strip().lower() for x in
+                   (scope.get("entity_domains") or []) if str(x).strip()]
+        if email:
+            emails = sorted(set(emails + [email]))
+        if not (emails or domains):
+            if ("contact_email" in scope or "entity_emails" in scope
+                    or "entity_domains" in scope):
+                return ["0"], []
+            return [], []
+        clause, params = self._entity_where("m", expr, expr_params, own,
+                                            emails, domains)
+        return [clause], params
+
     def populate_analytics_scope(self, name, scope, own_addresses=(),
                                 direction="both", include_drafts=False):
         """Create a per-request temporary table for one analytics scope.
@@ -2182,15 +2341,20 @@ class ArchiveDB:
         expr, expr_params = self._direction_expr(own_addresses)
         where, where_params = self._report_where(scope)
         # Predicates on the messages table (m.*) themselves: the report
-        # scope, then the exact domain filter.
+        # scope, then the exact domain filter and the exact participant
+        # predicates of a Contact & Organization entity.
         domain = str(scope.get("domain") or "").strip().lower()
         inner_clauses = []
         if domain:
             inner_clauses.append(self._domain_scope_sql())
+        entity_clauses, entity_params = self._entity_scope_clauses(
+            scope, own_addresses)
+        inner_clauses.extend(entity_clauses)
         if inner_clauses:
             where = ((where + " AND ") if where else "WHERE ") + \
                 " AND ".join(inner_clauses)
-        params = list(expr_params) + list(where_params) + [domain] * (2 if domain else 0)
+        params = (list(expr_params) + list(where_params)
+                  + [domain] * (2 if domain else 0) + entity_params)
         # Predicates on the classified direction of the derived table.
         outer = []
         if not include_drafts:
@@ -3212,7 +3376,8 @@ class ArchiveDB:
                 f"THEN {alias}.in_reply_to "
                 f"ELSE COALESCE({alias}.ref_tail, '') END")
 
-    def analytics_replies(self, name, own_addresses, limit=10):
+    def analytics_replies(self, name, own_addresses, limit=10,
+                          responder_emails=None):
         """Response pairing and response-time statistics of one scope.
 
         Pairing policy (every figure of the response analytics and its
@@ -3241,6 +3406,12 @@ class ArchiveDB:
           date), and no earlier qualifying response to the same source may
           exist — later replies to the same source are duplicate responses
           and counted apart.
+        * When ``responder_emails`` is given (an entity profile), a response
+          from an address that is neither the account nor a member of the
+          entity is counted apart as ``responder_outside_entity`` instead
+          of pairing: entity response figures must be attributable to the
+          entity, while the account's own replies remain the 'yours' side
+          of the same scope.
         * An eligible source without a verified response is `unmatched`,
           never reported as confirmed unanswered: the reply may exist
           outside the archive or without recorded headers.
@@ -3251,6 +3422,8 @@ class ArchiveDB:
         the sample). Sample sizes are always reported alongside.
         """
         own = [str(a2).strip().lower() for a2 in (own_addresses or []) if a2]
+        residents = {str(x).strip().lower() for x in
+                     (responder_emails or []) if str(x).strip()}
         r_expr, r_params = self._direction_expr(own, alias="r")
         contested = self.CONTESTED_MSGIDS
         with self._lock:
@@ -3315,7 +3488,8 @@ class ArchiveDB:
         counters = {"ambiguous_reference": 0, "draft_reply": 0,
                     "self_reply": 0, "responder_not_participant": 0,
                     "negative_duration": 0, "missing_timestamp": missing_ts,
-                    "duplicate_response": 0, "self_reference": 0}
+                    "duplicate_response": 0, "self_reference": 0,
+                    "responder_outside_entity": 0}
         candidates = {}
         for row in replies:
             rep = dict(row)
@@ -3337,6 +3511,13 @@ class ArchiveDB:
                 continue
             if rep["rsender"] == origin["osender"]:
                 counters["self_reply"] += 1
+                continue
+            if residents and rep["rsender"] not in own \
+                    and rep["rsender"] not in residents:
+                # Entity profiles: a response from a participant who is not
+                # a member of the selected entity is reported apart, never
+                # silently adopted as the entity's response time.
+                counters["responder_outside_entity"] += 1
                 continue
             if rep["rsender"] not in own and \
                     rep["rsender"] not in recipients.get(origin["oid"], ()):
@@ -3724,6 +3905,828 @@ class ArchiveDB:
                     "thread_attempts=0 WHERE id=? AND complete=1",
                     (msgid, irt, tail, root, row_id))
             self.conn.commit()
+
+    # --------------------------------- contact & organization intelligence
+    #
+    # Directories and entity profiles of the Contacts & Organizations
+    # workspace. Every count reuses the shared participant definition of the
+    # analytics workspace (sender side: any direction; recipient side: only
+    # messages the account actually sent; the account's own addresses and
+    # registered aliases excluded, other addresses on the same domain kept),
+    # so the directory reconciles with the analytics rankings by construction
+    # and every figure stays non-additive across entities, exactly as the
+    # workspace documents.
+
+    def entity_participant_union_sql(self, own_addresses=(),
+                                     include_drafts=False):
+        """All-time external-participant union, one row per (message, address).
+
+        The sender side contributes every non-draft message (a draft was
+        never sent, so it is no correspondence); the recipient side only
+        messages the account actually sent, mirroring the analytics
+        participant union. Each side is deduplicated per (message,
+        lowercased address), so an address listed twice in to/cc/bcc counts
+        its message once. ``atts`` is the number of attachment records of
+        the message — recorded metadata, never a payload read.
+
+        Returns ``(sql, params, own)``: the union SQL, its parameters (the
+        embedded direction expression appears once or twice), and the
+        lowered own-address list the caller excludes in its outer WHERE.
+        """
+        own = [str(a).strip().lower() for a in (own_addresses or []) if a]
+        expr, expr_params = self._direction_expr(own, alias="m")
+        sender_guard = f"AND ({expr}) <> 'draft'" if not include_drafts else ""
+        union = (
+            "SELECT m.id AS mid, lower(m.sender_email) AS addr, "
+            "MIN(m.sender_name) AS nm, m.date_ts AS ts, 'from' AS side, "
+            "(SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) "
+            "AS atts "
+            "FROM messages m "
+            f"WHERE instr(lower(m.sender_email), '@') > 0 {sender_guard} "
+            "GROUP BY m.id, lower(m.sender_email) "
+            "UNION ALL "
+            "SELECT r.message_id AS mid, lower(r.email) AS addr, "
+            "MIN(r.name) AS nm, m.date_ts AS ts, 'to' AS side, "
+            "(SELECT COUNT(*) FROM attachments a "
+            "WHERE a.message_id = r.message_id) AS atts "
+            "FROM recipients r JOIN messages m ON m.id = r.message_id "
+            f"WHERE instr(lower(r.email), '@') > 0 AND ({expr}) = 'outgoing' "
+            "GROUP BY r.message_id, lower(r.email)")
+        params = list(expr_params) * (2 if not include_drafts else 1)
+        return union, params, own
+
+    def entity_materialize_participants(self, name, scope_name=None,
+                                        own_addresses=(),
+                                        include_drafts=False):
+        """temp.name — the participant union with scope membership.
+
+        One row per (message, external address) plus ``inscope``: whether
+        the message belongs to the selected analytics scope (period,
+        folders, direction, drafts handling). Without ``scope_name`` every
+        row counts as in scope — the stateless equivalent of a scope without
+        filters, and the fast path the workspace takes for its default
+        view (no period, no folder restriction, both directions, drafts
+        excluded), because the union already carries exactly that scope.
+        """
+        union, uparams, own = self.entity_participant_union_sql(
+            own_addresses, include_drafts)
+        own_marks = ",".join("?" * len(own)) if own else ""
+        own_clause = f"WHERE u.addr NOT IN ({own_marks})" if own else ""
+        join = ""
+        if scope_name:
+            join = (f'LEFT JOIN temp."{scope_name}" s '
+                    "ON s.message_id = u.mid")
+        inscope = ("CASE WHEN s.message_id IS NOT NULL THEN 1 ELSE 0 END"
+                   if scope_name else "1")
+        sql = (f'CREATE TEMP TABLE "{name}" AS '
+               "SELECT u.mid AS mid, u.addr AS addr, u.nm AS nm, u.ts AS ts, "
+               f"u.side AS side, u.atts AS atts, {inscope} AS inscope "
+               f"FROM ({union}) AS u {join} {own_clause}")
+        with self._lock:
+            self.conn.execute(f'DROP TABLE IF EXISTS temp."{name}"')
+            self.conn.execute(sql, uparams + list(own))
+
+    @staticmethod
+    def _entity_status_expr(column, aggregate=True):
+        """Active/inactive/unknown classification of one last-seen column.
+
+        'unknown' when no dated correspondence is locally known; otherwise
+        the comparison of 'now' against the latest known date over the
+        configured inactivity threshold (days). Inactivity is a statement
+        about recorded correspondence only — never about customers,
+        relationships or commercial intent.
+
+        ``aggregate`` wraps the column in MAX(): on for the grouped inner
+        queries (one status per grouped entity), off when the column is
+        already one value per result row — the organization directory's
+        outer query, where a MAX would silently turn the whole paged query
+        into one single-group aggregate and collapse every organization
+        into a single arbitrary row.
+        """
+        col = f"MAX({column})" if aggregate else f"({column})"
+        return (f"CASE WHEN {col} IS NULL THEN 'unknown' "
+                f"WHEN ? - {col} <= ? * 86400 THEN 'active' "
+                f"ELSE 'inactive' END")
+
+    def _entity_search_clause(self, query, columns):
+        """LIKE search over normalized columns, '' when there is no query.
+
+        The term is matched against the address, the recorded display names
+        and the domain of an entity; '%', '_' and backslash are escaped so
+        a typed percent stays literal.
+        """
+        term = str(query or "").strip().lower()
+        if not term:
+            return "", []
+        like = "%" + term.replace("\\", "\\\\").replace("%", "\\%") \
+            .replace("_", "\\_") + "%"
+        parts = [f"lower(COALESCE({c}, '')) LIKE ? ESCAPE '\\'"
+                 for c in columns]
+        return "(" + " OR ".join(parts) + ")", [like] * len(columns)
+
+    @staticmethod
+    def _entity_org_filter(org_id, domain_column, email_column=None,
+                           public_domains=()):
+        """Explicit-association filter of one directory, or '' for 'any'.
+
+        ``org_id`` None selects every entity; a negative value selects the
+        entities with NO explicit association; a positive id selects the
+        entities explicitly associated with that organization. Domains
+        associate through domains only, so their directory passes no email
+        column. Only stored associations match — nothing is inferred from a
+        public provider or a name similarity.
+
+        When ``email_column`` is given (the contact directory) the shared
+        public-provider domains of ``public_domains`` (the caller owns the
+        list) never attribute an organization to a contact: the unrelated
+        users of a shared provider are not members of the organization
+        through it. The domain directory passes no email column because a
+        domain row reports its own stored association — including a shared
+        provider it was explicitly associated with.
+        """
+        if org_id is None:
+            return "", []
+        org_id = int(org_id)
+        pub = [str(d).strip().lower() for d in (public_domains or []) if d]
+        pub_marks = ",".join("?" * len(pub)) if pub else ""
+        # A domain association only attributes the organization when the
+        # domain is not a shared public provider.
+        dom_assoc = (f"SELECT 1 FROM org_directory_domains od "
+                     f"WHERE od.org_id = ? AND od.domain = {domain_column}")
+        if pub:
+            dom_assoc += f" AND od.domain NOT IN ({pub_marks})"
+        domain_org = f"EXISTS ({dom_assoc})"
+        contact_org = ""
+        if email_column:
+            contact_org = (" OR EXISTS (SELECT 1 FROM org_directory_contacts "
+                           f"oc WHERE oc.org_id = ? AND "
+                           f"oc.email = {email_column})")
+        if org_id <= 0:
+            contact_none = ""
+            if email_column:
+                contact_none = (" AND NOT EXISTS ("
+                                "SELECT 1 FROM org_directory_contacts oc "
+                                f"WHERE oc.email = {email_column})")
+            dom_none = ("NOT EXISTS (SELECT 1 FROM org_directory_domains od "
+                        f"WHERE od.domain = {domain_column}")
+            if pub:
+                dom_none += f" AND od.domain NOT IN ({pub_marks})"
+            return (dom_none + ")" + contact_none), pub
+        # Binding order is the lexical order of the placeholders: the domain
+        # case carries the organization id, then the provider exclusion
+        # list, then (for the contact directory) the contact case carries
+        # the organization id again.
+        params = [org_id] + pub + ([org_id] if email_column else [])
+        return ("(" + domain_org + contact_org + ")", params)
+
+    def entity_contact_directory(self, part_name, query="", sort="recent",
+                                 org_id=None, page=1, page_size=25,
+                                 inactive_days=90, now=None,
+                                 public_domains=()):
+        """One page of the contact directory over a materialized participant
+        table.
+
+        Every row reconciles with the analytics correspondents ranking of
+        the same scope: ``messages``/``incoming``/``outgoing`` count
+        deduplicated messages of the selected scope (a message listing the
+        same address twice can make in+out exceed the unique count, exactly
+        as in the reports); ``first_seen``/``last_seen`` are the dates
+        recorded over the entire local archive — they drive the relationship
+        status and stay correct when a narrower scope is selected.
+        ``attachments`` is the number of attachment records (metadata) of
+        the in-scope messages. ``org_*`` carry the names and ids of the
+        explicitly associated organizations (contact association or domain
+        association), never an inference. A domain association attributes
+        the organization only when the domain is not a shared public
+        provider (``public_domains``): the unrelated users of a shared
+        provider are never members of the organization through it.
+        """
+        now = int(now if now is not None else time.time())
+        days = int(inactive_days if inactive_days is not None else 90)
+        pub = [str(d).strip().lower() for d in (public_domains or []) if d]
+        pub_marks = ",".join("?" * len(pub)) if pub else ""
+        # The domain branch of one attribution subquery: the organization
+        # is attributed through the contact's own address, or through its
+        # email domain when that domain is not a shared public provider.
+        dom_org = (f"SELECT od.org_id FROM org_directory_domains od "
+                   f"WHERE od.domain = {self._domain_of('u.addr')}")
+        if pub:
+            dom_org += f" AND od.domain NOT IN ({pub_marks})"
+        order = {
+            "messages": "g.messages DESC, g.email ASC",
+            "recent": "g.last_seen DESC NULLS LAST, g.email ASC",
+            "first": "g.first_seen ASC NULLS LAST, g.email ASC",
+            "name": "g.name_sort ASC, g.email ASC",
+        }.get(sort, "g.last_seen DESC NULLS LAST, g.email ASC")
+        inner = f"""
+            SELECT u.addr AS email,
+                   GROUP_CONCAT(DISTINCT u.nm) AS names,
+                   {self._domain_of('u.addr')} AS domain,
+                   COUNT(DISTINCT u.mid) AS messages_all,
+                   MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen,
+                   COUNT(DISTINCT CASE WHEN u.inscope = 1 THEN u.mid END)
+                       AS messages,
+                   SUM(CASE WHEN u.side = 'from' AND u.inscope = 1
+                            THEN 1 ELSE 0 END) AS incoming,
+                   SUM(CASE WHEN u.side = 'to' AND u.inscope = 1
+                            THEN 1 ELSE 0 END) AS outgoing,
+                   SUM(CASE WHEN u.inscope = 1 THEN u.atts ELSE 0 END)
+                       AS attachments,
+                   MIN(COALESCE(NULLIF(u.nm, ''), u.addr)) AS name_sort,
+                   {self._entity_status_expr('u.ts')} AS status,
+                   (SELECT GROUP_CONCAT(DISTINCT o.name)
+                      FROM org_directory o WHERE o.id IN (
+                        SELECT oc.org_id FROM org_directory_contacts oc
+                        WHERE oc.email = u.addr
+                        UNION
+                        {dom_org}))
+                       AS org_names,
+                   (SELECT GROUP_CONCAT(DISTINCT o.id)
+                      FROM org_directory o WHERE o.id IN (
+                        SELECT oc.org_id FROM org_directory_contacts oc
+                        WHERE oc.email = u.addr
+                        UNION
+                        {dom_org}))
+                       AS org_ids
+            FROM temp."{part_name}" u
+            GROUP BY u.addr
+            HAVING COUNT(DISTINCT CASE WHEN u.inscope = 1 THEN u.mid END) > 0"""
+        search_clause, search_params = self._entity_search_clause(
+            query, ["g.email", "g.names", "g.domain"])
+        org_clause, org_params = self._entity_org_filter(
+            org_id, "g.domain", "g.email", public_domains=pub)
+        parts = [str(t).strip() for t in ("1=1", search_clause, org_clause)
+                 if str(t).strip()]
+        where = "WHERE " + " AND ".join(parts)
+        outer = f"""SELECT g.email AS email, COALESCE(g.names, '') AS names,
+                           g.domain AS domain, g.messages AS messages,
+                           g.incoming AS incoming, g.outgoing AS outgoing,
+                           g.attachments AS attachments,
+                           g.first_seen AS first_seen, g.last_seen AS last_seen,
+                           g.messages_all AS messages_all,
+                           g.status AS status,
+                           COALESCE(g.org_names, '') AS org_names,
+                           COALESCE(g.org_ids, '') AS org_ids
+                    FROM ({inner.strip()}) g {where}
+                    ORDER BY {order} LIMIT ? OFFSET ?"""
+        offset = max(0, (int(page) - 1) * int(page_size))
+        # Binding order follows the lexical position of the parameters: the
+        # status expression, then the two attribution subqueries of the
+        # inner query (each carries the provider list once), then the outer
+        # search and organization filters, then the page.
+        params = ([now, days] + pub + pub + search_params + org_params
+                  + [int(page_size), offset])
+        with self._lock:
+            rows = [dict(r) for r in self.conn.execute(outer, params).fetchall()]
+            total = self.conn.execute(
+                f"SELECT COUNT(*) AS n FROM ({inner.strip()}) g {where}",
+                [now, days] + pub + pub + search_params + org_params
+            ).fetchone()["n"]
+        return {"rows": rows, "total": total, "page": int(page),
+                "page_size": int(page_size)}
+
+    def entity_domain_directory(self, part_name, query="", sort="messages",
+                                org_id=None, page=1, page_size=25,
+                                inactive_days=90, now=None):
+        """One page of the email-domain directory.
+
+        The account's own addresses are excluded while other contacts on
+        the account's own domain stay included, exactly as the analytics
+        domain ranking. ``messages`` counts each relevant message once no
+        matter how many of its participants are on the domain. Whether a
+        domain is a public provider is the caller's classification
+        (export.PUBLIC_PROVIDERS) — a domain is never itself an
+        organization here, and ``org_*`` reports only stored associations.
+        """
+        now = int(now if now is not None else time.time())
+        days = int(inactive_days if inactive_days is not None else 90)
+        order = {
+            "messages": "g.messages DESC, g.domain ASC",
+            "recent": "g.last_seen DESC NULLS LAST, g.domain ASC",
+            "first": "g.first_seen ASC NULLS LAST, g.domain ASC",
+            "name": "g.domain ASC",
+        }.get(sort, "g.messages DESC, g.domain ASC")
+        inner = f"""
+            SELECT {self._domain_of('u.addr')} AS domain,
+                   COUNT(DISTINCT u.addr) AS contacts_all,
+                   COUNT(DISTINCT CASE WHEN u.inscope = 1 THEN u.addr END)
+                       AS contacts,
+                   COUNT(DISTINCT u.mid) AS messages_all,
+                   MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen,
+                   COUNT(DISTINCT CASE WHEN u.inscope = 1 THEN u.mid END)
+                       AS messages,
+                   SUM(CASE WHEN u.side = 'from' AND u.inscope = 1
+                            THEN 1 ELSE 0 END) AS incoming,
+                   SUM(CASE WHEN u.side = 'to' AND u.inscope = 1
+                            THEN 1 ELSE 0 END) AS outgoing,
+                   SUM(CASE WHEN u.inscope = 1 THEN u.atts ELSE 0 END)
+                       AS attachments,
+                   {self._entity_status_expr('u.ts')} AS status,
+                   (SELECT GROUP_CONCAT(DISTINCT o.name)
+                      FROM org_directory o WHERE o.id IN (
+                        SELECT od.org_id FROM org_directory_domains od
+                        WHERE od.domain = {self._domain_of('u.addr')}))
+                       AS org_names,
+                   (SELECT GROUP_CONCAT(DISTINCT o.id)
+                      FROM org_directory o WHERE o.id IN (
+                        SELECT od.org_id FROM org_directory_domains od
+                        WHERE od.domain = {self._domain_of('u.addr')}))
+                       AS org_ids
+            FROM temp."{part_name}" u
+            WHERE {self._domain_of('u.addr')} <> ''
+            GROUP BY {self._domain_of('u.addr')}
+            HAVING COUNT(DISTINCT CASE WHEN u.inscope = 1 THEN u.mid END) > 0"""
+        search_clause, search_params = self._entity_search_clause(
+            query, ["g.domain", "g.org_names"])
+        org_clause, org_params = self._entity_org_filter(org_id, "g.domain")
+        parts = [str(t).strip() for t in ("1=1", search_clause, org_clause)
+                 if str(t).strip()]
+        where = "WHERE " + " AND ".join(parts)
+        outer = f"""SELECT g.domain AS domain, g.contacts AS contacts,
+                           g.contacts_all AS contacts_all,
+                           g.messages AS messages, g.incoming AS incoming,
+                           g.outgoing AS outgoing, g.attachments AS attachments,
+                           g.first_seen AS first_seen, g.last_seen AS last_seen,
+                           g.messages_all AS messages_all, g.status AS status,
+                           COALESCE(g.org_names, '') AS org_names,
+                           COALESCE(g.org_ids, '') AS org_ids
+                    FROM ({inner.strip()}) g {where}
+                    ORDER BY {order} LIMIT ? OFFSET ?"""
+        offset = max(0, (int(page) - 1) * int(page_size))
+        params = ([now, days] + search_params + org_params
+                  + [int(page_size), offset])
+        with self._lock:
+            rows = [dict(r) for r in self.conn.execute(outer, params).fetchall()]
+            total = self.conn.execute(
+                f"SELECT COUNT(*) AS n FROM ({inner.strip()}) g {where}",
+                [now, days] + search_params + org_params).fetchone()["n"]
+        return {"rows": rows, "total": total, "page": int(page),
+                "page_size": int(page_size)}
+
+    def entity_org_materialize(self, name, part_name, public_domains=()):
+        """temp.name(org_id, mid, ts, atts, inscope) — the membership of
+        every explicitly associated organization, one row per
+        (organization, message), deduplicated across all associated
+        contacts and domains: a message spanning several members of one
+        organization counts exactly once for it.
+
+        Built only from stored associations (org_directory_domains and
+        org_directory_contacts); no domain is ever assumed to be an
+        organization, and the account's own addresses are already excluded
+        from the participant table. A shared public-provider domain
+        (``public_domains``, the caller owns the list) never expands the
+        membership to the unrelated users of that provider: its
+        association stays stored and is labelled as a shared provider,
+        but only the explicitly associated contact addresses are members
+        of the organization through it.
+        """
+        dom = self._domain_of('u.addr')
+        pub = [str(d).strip().lower() for d in (public_domains or []) if d]
+        # The domain branch keeps the provider domains out of the join, so
+        # an address on a shared provider can only enter the membership
+        # through its own explicitly stored contact association.
+        dom_where = f"JOIN org_directory_domains dd ON dd.domain = {dom}"
+        if pub:
+            dom_where += (" AND dd.domain NOT IN ("
+                          + ",".join("?" * len(pub)) + ")")
+        sql = (f'CREATE TEMP TABLE "{name}" AS '
+               "SELECT x.org_id AS org_id, x.mid AS mid, "
+               "MAX(x.inscope) AS inscope, MAX(x.ts) AS ts, "
+               "MAX(x.atts) AS atts FROM ("
+               f"SELECT o.id AS org_id, u.mid AS mid, u.inscope AS inscope, "
+               f"u.ts AS ts, u.atts AS atts "
+               f'FROM temp."{part_name}" u '
+               f"{dom_where} "
+               f"JOIN org_directory o ON o.id = dd.org_id "
+               "UNION "
+               f"SELECT o.id AS org_id, u.mid AS mid, u.inscope AS inscope, "
+               f"u.ts AS ts, u.atts AS atts "
+               f'FROM temp."{part_name}" u '
+               "JOIN org_directory_contacts oc ON oc.email = u.addr "
+               "JOIN org_directory o ON o.id = oc.org_id) x "
+               "GROUP BY x.org_id, x.mid")
+        with self._lock:
+            self.conn.execute(f'DROP TABLE IF EXISTS temp."{name}"')
+            self.conn.execute(sql, pub)
+
+    def entity_org_directory(self, mem_name, query="", sort="messages",
+                             page=1, page_size=25, inactive_days=90,
+                             now=None, own_addresses=()):
+        """One page of the explicitly associated organizations directory.
+
+        Row counts come from the membership table of ``entity_org_materialize``
+        (deduplicated per organization), so a message involving several
+        associated contacts counts once. Organizations without any
+        association — nothing links them to correspondence yet — are listed
+        with zero counts instead of being hidden.
+        """
+        own = [str(a).strip().lower() for a in (own_addresses or []) if a]
+        expr, expr_params = self._direction_expr(own, alias="m")
+        now = int(now if now is not None else time.time())
+        days = int(inactive_days if inactive_days is not None else 90)
+        order = {
+            "messages": "g.messages DESC, g.name ASC",
+            "recent": "g.last_seen DESC NULLS LAST, g.name ASC",
+            "first": "g.first_seen ASC NULLS LAST, g.name ASC",
+            "name": "g.name ASC",
+        }.get(sort, "g.messages DESC, g.name ASC")
+        inner = f"""
+            SELECT o.id AS id, o.name AS name, o.note AS note,
+                   o.created_at AS created_at,
+                   (SELECT COUNT(*) FROM org_directory_domains x
+                    WHERE x.org_id = o.id) AS domain_count,
+                   (SELECT COUNT(*) FROM org_directory_contacts x
+                    WHERE x.org_id = o.id) AS contact_count,
+                   COALESCE(m.messages_all, 0) AS messages_all,
+                   COALESCE(m.messages, 0) AS messages,
+                   COALESCE(m.incoming, 0) AS incoming,
+                   COALESCE(m.outgoing, 0) AS outgoing,
+                   COALESCE(m.attachments, 0) AS attachments,
+                   m.first_seen AS first_seen, m.last_seen AS last_seen,
+                   (SELECT GROUP_CONCAT(DISTINCT dd.domain)
+                    FROM org_directory_domains dd WHERE dd.org_id = o.id)
+                       AS domain_list,
+                   (SELECT GROUP_CONCAT(DISTINCT oc.email)
+                    FROM org_directory_contacts oc WHERE oc.org_id = o.id)
+                       AS contact_list
+            FROM org_directory o LEFT JOIN (
+                SELECT om.org_id AS org_id,
+                       COUNT(*) AS messages_all,
+                       SUM(om.inscope) AS messages,
+                       SUM(CASE WHEN om.inscope = 1 AND ({expr}) = 'incoming'
+                                THEN 1 ELSE 0 END) AS incoming,
+                       SUM(CASE WHEN om.inscope = 1 AND ({expr}) = 'outgoing'
+                                THEN 1 ELSE 0 END) AS outgoing,
+                       SUM(CASE WHEN om.inscope = 1 THEN om.atts ELSE 0 END)
+                           AS attachments,
+                       MIN(om.ts) AS first_seen, MAX(om.ts) AS last_seen
+                FROM temp."{mem_name}" om JOIN messages m ON m.id = om.mid
+                GROUP BY om.org_id) m ON m.org_id = o.id"""
+        search_clause, search_params = self._entity_search_clause(
+            query, ["g.name", "g.note", "g.domain_list"])
+        parts = [str(t).strip() for t in ("1=1", search_clause)
+                 if str(t).strip()]
+        where = "WHERE " + " AND ".join(parts)
+        status = self._entity_status_expr("g.last_seen", aggregate=False)
+        outer = f"""SELECT g.id AS id, g.name AS name, g.note AS note,
+                           g.created_at AS created_at,
+                           g.domain_count AS domain_count,
+                           g.contact_count AS contact_count,
+                           g.messages_all AS messages_all,
+                           g.messages AS messages, g.incoming AS incoming,
+                           g.outgoing AS outgoing,
+                           g.attachments AS attachments,
+                           g.first_seen AS first_seen, g.last_seen AS last_seen,
+                           {status} AS status,
+                           COALESCE(g.domain_list, '') AS domain_list,
+                           COALESCE(g.contact_list, '') AS contact_list
+                    FROM ({inner.strip()}) g {where}
+                    ORDER BY {order} LIMIT ? OFFSET ?"""
+        offset = max(0, (int(page) - 1) * int(page_size))
+        # The direction expression appears twice inside the inner subquery
+        # (incoming/outgoing), so its parameters are bound twice.
+        # Binding order follows the lexical position of the placeholders:
+        # the status expression of the outer SELECT comes first, then the
+        # two direction cases of the inner subquery, then the search term
+        # and the page. (A different order here silently classifies every
+        # message as incoming — the parameters are plain values, so SQLite
+        # never raises a count error.)
+        params = ([now, days] + list(expr_params) * 2 + search_params
+                  + [int(page_size), offset])
+        with self._lock:
+            rows = [dict(r) for r in self.conn.execute(outer, params).fetchall()]
+            total = self.conn.execute(
+                f"SELECT COUNT(*) AS n FROM ({inner.strip()}) g {where}",
+                list(expr_params) * 2 + search_params).fetchone()["n"]
+        return {"rows": rows, "total": total, "page": int(page),
+                "page_size": int(page_size)}
+
+    def entity_domain_members(self, part_name, domains):
+        """Distinct archived participant addresses on one set of domains.
+
+        Used by the Contacts & Organizations workspace to attribute a
+        response to a domain or organization entity: every address of the
+        materialized participant union that sits on one of the given email
+        domains is a member of that entity. The account's own addresses are
+        already absent from the participant union.
+        """
+        doms = [str(d).strip().lower() for d in (domains or [])
+                if str(d).strip()]
+        if not doms:
+            return []
+        marks = ",".join("?" * len(doms))
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT DISTINCT u.addr AS addr
+                    FROM temp."{part_name}" u
+                    WHERE {self._domain_of('u.addr')} IN ({marks})''',
+                doms).fetchall()
+        return sorted(row["addr"] for row in rows)
+
+    def entity_recorded_stats(self, part_name, kind, key, mem_name=None,
+                              inactive_days=90, now=None):
+        """First/latest recorded correspondence and totals of one entity
+        over the ENTIRE local archive (no scope), for the relationship
+        status card and the 'recorded' dates of the profile.
+
+        ``kind`` is 'contact' (one address), 'domain' (one email domain) or
+        'org' (an explicitly associated organization, counted over its
+        membership table). Undated messages contribute to the message count
+        but never to first/latest, matching the analytics date handling.
+        """
+        if kind == "contact":
+            where, params = "u.addr = ?", [str(key or "").strip().lower()]
+            source = f'FROM temp."{part_name}" u'
+        elif kind == "domain":
+            where = f"{self._domain_of('u.addr')} = ?"
+            params = [str(key or "").strip().lower()]
+            source = f'FROM temp."{part_name}" u'
+        else:
+            where, params = "om.org_id = ?", [int(key or 0)]
+            source = f'FROM temp."{mem_name}" om'
+        now = int(now if now is not None else time.time())
+        days = int(inactive_days if inactive_days is not None else 90)
+        with self._lock:
+            row = self.conn.execute(
+                f"""SELECT COUNT(*) AS messages,
+                           MIN(ts) AS first_seen, MAX(ts) AS last_seen
+                    {source} WHERE {where}""", params).fetchone()
+            result = dict(row)
+            result["first_seen_ts"] = result["first_seen"]
+            result["last_seen_ts"] = result["last_seen"]
+            result["first_seen"] = (self.conn.execute(
+                "SELECT substr(an_local(?), 1, 10)", (result["first_seen"],)
+            ).fetchone()[0] if result["first_seen"] else None)
+            result["last_seen"] = (self.conn.execute(
+                "SELECT substr(an_local(?), 1, 10)", (result["last_seen"],)
+            ).fetchone()[0] if result["last_seen"] else None)
+        # Same classification as the directory rows: 'unknown' when no dated
+        # correspondence is locally known, otherwise the configured
+        # inactivity threshold over the latest RECORDED date — a statement
+        # about recorded correspondence only.
+        last = result["last_seen_ts"]
+        if last is None:
+            result["status"] = "unknown"
+        elif now - last <= days * 86400:
+            result["status"] = "active"
+        else:
+            result["status"] = "inactive"
+        result.pop("first_seen_ts", None)
+        result.pop("last_seen_ts", None)
+        return result
+
+    def entity_names(self, email):
+        """Recorded display names of one contact address, with the number
+        of messages carrying each.
+
+        Names are collected from the sender side and the recipient side
+        across the whole archive; conflicting names are all reported —
+        nothing is merged, and no two addresses are ever combined because
+        their names look similar.
+        """
+        addr = str(email or "").strip().lower()
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT n.nm AS name, COUNT(*) AS messages,
+                          MIN(n.ts) AS first_seen, MAX(n.ts) AS last_seen
+                   FROM (
+                     SELECT m.id AS mid, m.sender_name AS nm, m.date_ts AS ts
+                     FROM messages m WHERE lower(m.sender_email) = ?
+                     UNION
+                     SELECT r.message_id, r.name, m.date_ts
+                     FROM recipients r JOIN messages m ON m.id = r.message_id
+                     WHERE lower(r.email) = ?) n
+                   GROUP BY n.nm
+                   ORDER BY messages DESC, n.nm ASC NULLS LAST""",
+                (addr, addr)).fetchall()
+        return [dict(r) for r in rows]
+
+    def entity_subjects(self, name, limit=10):
+        """Recurring recorded subjects of one populated scope.
+
+        Ranking key is the NORMALIZED subject (lower-cased, surrounding
+        whitespace trimmed), so ' Hello ' and 'hello' join one entry (case
+        and surrounding whitespace only — a 'Re:' prefix is never
+        stripped); the shown literal is the alphabetically first recorded
+        variant, never a reconstructed or generated subject. Messages
+        without a recorded subject are excluded (no subject is not a
+        subject).
+        Subject similarity is never used to form a conversation: linkage
+        comes only from the recorded thread headers.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT lower(trim(COALESCE(m.subject, ''))) AS subject_key,
+                           COUNT(DISTINCT m.id) AS messages,
+                           MIN(COALESCE(m.subject, '')) AS subject
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    WHERE lower(trim(COALESCE(m.subject, ''))) <> ''
+                    GROUP BY subject_key
+                    ORDER BY messages DESC, subject_key ASC
+                    LIMIT ?''', (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
+    def entity_window_counts(self, name, date_from=None, date_to=None):
+        """Deduplicated message counts of one populated scope inside one
+        date window, for the current-versus-previous-period comparison of
+        an entity profile. Drafts follow the scope (included only when the
+        scope includes them); undated messages never fall inside a bounded
+        window, exactly as the analytics scope handles them.
+        """
+        clauses, params = [], []
+        if date_from is not None:
+            clauses.append("date_ts >= ?")
+            params.append(int(date_from))
+        if date_to is not None:
+            clauses.append("date_ts <= ?")
+            params.append(int(date_to))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            row = self.conn.execute(
+                f'''SELECT COUNT(*) AS messages,
+                           COALESCE(SUM(direction = 'incoming'), 0) AS incoming,
+                           COALESCE(SUM(direction = 'outgoing'), 0) AS outgoing
+                    FROM temp."{name}" {where}''', params).fetchone()
+        return dict(row)
+
+    # --------------------------------------------------- organization directory
+
+    def org_directory_list(self):
+        """All explicitly associated organizations (id, name, note and the
+        count of stored associations), newest first."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT o.id AS id, o.name AS name, o.note AS note,
+                          o.created_at AS created_at, o.updated_at AS updated_at,
+                          (SELECT COUNT(*) FROM org_directory_domains x
+                           WHERE x.org_id = o.id) AS domain_count,
+                          (SELECT COUNT(*) FROM org_directory_contacts x
+                           WHERE x.org_id = o.id) AS contact_count
+                   FROM org_directory o
+                   ORDER BY o.name_norm ASC""").fetchall()
+        return [dict(r) for r in rows]
+
+    def org_directory_all_associations(self):
+        """Every stored association, grouped per organization.
+
+        The directory filter and the contact/domain rows resolve
+        associations with one lookup each; the profile resolves the
+        association lists the same way.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT o.id AS org_id, o.name AS org_name,
+                          'domain' AS kind, dd.domain AS value,
+                          dd.source AS source, dd.created_at AS created_at
+                   FROM org_directory o JOIN org_directory_domains dd
+                     ON dd.org_id = o.id
+                   UNION ALL
+                   SELECT o.id, o.name, 'contact', oc.email, oc.source,
+                          oc.created_at
+                   FROM org_directory o JOIN org_directory_contacts oc
+                     ON oc.org_id = o.id
+                   ORDER BY 2 ASC, 4 ASC, 5 ASC""").fetchall()
+        return [dict(r) for r in rows]
+
+    def org_directory_get(self, org_id):
+        """One organization with its stored association lists, or None."""
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT o.id AS id, o.name AS name, o.note AS note,
+                          o.created_at AS created_at, o.updated_at AS updated_at
+                   FROM org_directory o WHERE o.id = ?""",
+                (int(org_id),)).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["domains"] = [dict(r) for r in self.conn.execute(
+                """SELECT domain AS value, source, created_at
+                   FROM org_directory_domains WHERE org_id = ?
+                   ORDER BY domain ASC""", (int(org_id),)).fetchall()]
+            result["contacts"] = [dict(r) for r in self.conn.execute(
+                """SELECT email AS value, source, created_at
+                   FROM org_directory_contacts WHERE org_id = ?
+                   ORDER BY email ASC""", (int(org_id),)).fetchall()]
+        return result
+
+    def org_directory_create(self, name, note=""):
+        """Create one explicitly associated organization. Returns its id,
+        or None when the name is empty or already taken."""
+        clean = str(name or "").strip()
+        if not clean:
+            return None
+        norm = normalize_name(clean)
+        if not norm:
+            return None
+        stamp = utc_now_iso()
+        with self._lock:
+            exists = self.conn.execute(
+                "SELECT 1 FROM org_directory WHERE name_norm = ?",
+                (norm,)).fetchone()
+            if exists:
+                return None
+            cur = self.conn.execute(
+                "INSERT INTO org_directory (name, name_norm, note, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (clean, norm, str(note or "").strip(), stamp, stamp))
+            self.conn.commit()
+            return cur.lastrowid
+
+    def org_directory_update(self, org_id, name=None, note=None):
+        """Rename and/or re-note one organization. Returns whether it
+        existed and the new name was not already taken by another."""
+        org_id = int(org_id)
+        clean = str(name or "").strip() if name is not None else None
+        if clean == "":
+            return False  # an explicitly empty name is never a rename
+        norm = normalize_name(clean) if clean else None
+        if clean and not norm:
+            return False
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT name_norm FROM org_directory WHERE id = ?",
+                (org_id,)).fetchone()
+            if row is None:
+                return False
+            if norm and norm != row["name_norm"]:
+                clash = self.conn.execute(
+                    "SELECT 1 FROM org_directory WHERE name_norm = ? "
+                    "AND id <> ?", (norm, org_id)).fetchone()
+                if clash:
+                    return False
+            sets, params = [], []
+            if clean:
+                sets.extend(["name = ?", "name_norm = ?"])
+                params += [clean, norm]
+            if note is not None:
+                sets.append("note = ?")
+                params.append(str(note or "").strip())
+            if not sets:
+                return True
+            sets.append("updated_at = ?")
+            params.append(utc_now_iso())
+            params.append(org_id)
+            self.conn.execute(
+                f"UPDATE org_directory SET {', '.join(sets)} WHERE id = ?",
+                params)
+            self.conn.commit()
+            return True
+
+    def org_directory_delete(self, org_id):
+        """Delete one organization and ONLY its local associations.
+
+        Archived messages, contacts and attachment records are untouched:
+        the cascade removes association rows, nothing else, and the
+        correspondence of the former members stays fully intact.
+        """
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM org_directory WHERE id = ?", (int(org_id),))
+            self.conn.commit()
+            return True
+
+    def org_directory_associate(self, org_id, kind, value):
+        """Associate one domain or contact address with one organization.
+
+        The value is normalized (lower-cased, trimmed) and must carry an '@'
+        for a contact (a bare local part is never an address). Duplicates
+        are ignored. Returns True when a new association was stored.
+        """
+        org_id = int(org_id)
+        kind = str(kind or "").strip().lower()
+        clean = str(value or "").strip().lower()
+        if kind not in ("domain", "contact") or not clean:
+            return False
+        if kind == "contact" and "@" not in clean:
+            return False
+        table = ("org_directory_domains" if kind == "domain"
+                 else "org_directory_contacts")
+        column = "domain" if kind == "domain" else "email"
+        with self._lock:
+            cur = self.conn.execute(
+                f"INSERT OR IGNORE INTO {table} (org_id, {column}, source, "
+                "created_at) VALUES (?, ?, 'user', ?)",
+                (org_id, clean, utc_now_iso()))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def org_directory_dissociate(self, org_id, kind, value):
+        """Remove one stored association. The messages that matched it stay
+        exactly where they are; only the association is forgotten."""
+        org_id = int(org_id)
+        kind = str(kind or "").strip().lower()
+        clean = str(value or "").strip().lower()
+        if kind not in ("domain", "contact") or not clean:
+            return False
+        table = ("org_directory_domains" if kind == "domain"
+                 else "org_directory_contacts")
+        column = "domain" if kind == "domain" else "email"
+        with self._lock:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE org_id = ? AND {column} = ?",
+                (org_id, clean))
+            self.conn.commit()
+            return True
 
 
 def content_hash_of(raw: bytes) -> str:

@@ -4,12 +4,10 @@
   "version": "Version",
   "developedBy": "Developed by",
   "developer": "Titanium",
-
   "firstRun": {
     "choose": "Choose your language",
     "tagline": "Offline email archive for Windows"
   },
-
   "nav": {
     "archive": "Archive",
     "analytics": "Analytics",
@@ -18,10 +16,10 @@
     "syncEmails": "Sync Emails",
     "createReport": "Create Report",
     "updates": "Updates",
-    "exit": "Exit Application"
+    "exit": "Exit Application",
+    "contacts": "Contacts & Organizations"
   },
   "languageSwitchTitle": "Language",
-
   "lock": {
     "settingsTitle": "Application Password",
     "settingsBody": "When enabled, MailDaan asks for this password after every start before the archive becomes accessible. This is an application access lock only — it does not encrypt the email archive.",
@@ -51,17 +49,14 @@
     "hidePassword": "Hide password",
     "save": "Save Password"
   },
-
   "search": {
     "didYouMean": "Did you mean",
     "was": "?"
   },
-
   "theme": {
     "light": "Light",
     "dark": "Dark"
   },
-
   "tls": {
     "title": "Untrusted certificate",
     "body": "The IMAP server's TLS certificate could not be verified against the certificate authorities trusted by this computer.",
@@ -78,7 +73,6 @@
     "caFailed": "The selected file is not a usable PEM certificate authority.",
     "changed": "The certificate changed while you were deciding. Please review the certificate and try again."
   },
-
   "accounts": {
     "title": "Email Accounts",
     "add": "Add Account",
@@ -108,7 +102,6 @@
     "removeWhileSyncing": "This account is being synchronized. Cancel the synchronization first.",
     "running": "Syncing"
   },
-
   "config": {
     "imapServer": "IMAP Server",
     "imapPort": "IMAP Port",
@@ -120,7 +113,6 @@
     "invalidPort": "Port must be a number between 1 and 65535.",
     "requirements": "Your password is used only for this synchronization and is never stored."
   },
-
   "settings": {
     "appTitle": "Application Settings",
     "accountTitle": "Email Account Settings",
@@ -130,7 +122,6 @@
     "saved": "Settings saved.",
     "note": "The password is never stored. You will be asked for it when syncing."
   },
-
   "sync": {
     "title": "Synchronization",
     "statusTitle": "Status",
@@ -181,7 +172,6 @@
     "tlsError": "A secure connection to the IMAP server could not be established.",
     "failed": "Synchronization failed before it could finish."
   },
-
   "org": {
     "title": "Organize",
     "starred": "Starred",
@@ -254,7 +244,6 @@
     "staleFolder": "a folder that no longer exists",
     "staleCollection": "a collection that no longer exists"
   },
-
   "health": {
     "quickCheck": "Quick Check",
     "fullCheck": "Full Check",
@@ -263,7 +252,7 @@
     "cancelConfirm": "Are you sure you want to cancel the health scan? Partial results are kept.",
     "exportReport": "Export Report",
     "exportDone": "Archive health report saved.",
-    "scanRunning": "Health scan running",
+    "scanRunning": "A health scan is running for this archive. Cancel it before changing the archive.",
     "stageRunning": "Running",
     "stageStart": "Starting",
     "stageDatabase": "Verifying database",
@@ -283,13 +272,12 @@
     "statusCompleted": "Completed",
     "statusPartial": "Partial",
     "statusCancelled": "Cancelled",
-    "statusError": "Failed",
+    "statusError": "Error",
     "statusUnknown": "Unknown",
     "cancelledNote": "Cancelled: partial results only — some stages did not run.",
     "errorNote": "The scan failed before finishing.",
     "partialNote": "The database check failed; the file checks still ran with what the database could give.",
     "scanActiveExit": "A health scan is still running. Exit anyway? The scan is read-only, so the archive is unaffected; the partial results are discarded.",
-
     "totalMessages": "Archived messages",
     "complete": "complete",
     "incomplete": "incomplete",
@@ -309,7 +297,6 @@
     "lastSuccessfulSync": "Last successful synchronization",
     "syncRuns": "runs in history",
     "lastHealthScan": "Last completed health scan",
-
     "syncHealthTitle": "Synchronization health",
     "lastSyncStatus": "Last synchronization",
     "unresolvedFailures": "Unresolved message-fetch failures",
@@ -317,7 +304,6 @@
     "newAbbr": "new",
     "errorsAbbr": "errors",
     "syncNote": "Historical failures belong to the runs above; unresolved failures still need another synchronization. Locally deleted messages are never counted as failures.",
-
     "dbVerificationTitle": "Database verification",
     "dbQuickCheck": "SQLite quick check",
     "dbIntegrityCheck": "SQLite integrity check",
@@ -326,7 +312,6 @@
     "ok": "OK",
     "problemsFound": "Problems found",
     "notRunInQuick": "Not run in a Quick Check",
-
     "fileAvailabilityTitle": "File availability",
     "emlFiles": "Referenced EML files",
     "attachmentFiles": "Referenced attachment files",
@@ -334,7 +319,6 @@
     "missing": "missing",
     "inaccessible": "inaccessible",
     "invalid": "invalid paths",
-
     "integrityTitle": "Integrity verification",
     "emlHashVerification": "EML files verified against their reference hash",
     "emlMismatch": "EML hash mismatches",
@@ -345,7 +329,6 @@
     "fullCheckOnly": "Computed only by a Full Check.",
     "integrityNote": "A stored message hash is a valid reference for the exact stored file, including the partial EML of a message archived without attachments.",
     "observedNote": "Attachment hashes are observations of the current files — no trusted reference hash exists, so they are not verified integrity results.",
-
     "findingsTitle": "Detailed Findings",
     "allCategories": "All categories",
     "allStatuses": "All statuses",
@@ -363,7 +346,6 @@
     "of": "of",
     "showMessage": "Show message",
     "showFolder": "Show folder",
-
     "catEml": "Message file",
     "catAttachment": "Attachment",
     "catMessage": "Message",
@@ -371,7 +353,6 @@
     "catFolder": "Folder",
     "catDatabase": "Database",
     "catUnreferenced": "Unreferenced file",
-
     "statusMissing": "Missing",
     "statusInaccessible": "Inaccessible",
     "statusInvalidPath": "Invalid path",
@@ -380,9 +361,7 @@
     "statusUnreferenced": "Unreferenced",
     "statusInconclusive": "Inconclusive",
     "statusUnresolved": "Unresolved",
-    "statusError": "Error",
     "statusObserved": "Observed",
-
     "expIncompleteMessage": "The message was archived partially: its EML file contains only the message headers, not the full original message.",
     "expInvalidPath": "The stored file path is not a valid archive-relative path, so it cannot be verified.",
     "expEmlMissing": "The EML file referenced by this message does not exist in the archive directory.",
@@ -401,15 +380,12 @@
     "expDbOrphans": "The database contains records that reference messages or folders that no longer exist.",
     "expDbError": "A database verification check could not be completed.",
     "expScanError": "The health scan failed before it could finish.",
-
     "failed": "Archive Health is unavailable right now.",
     "alreadyRunning": "A health scan is already running for this account.",
     "syncRunning": "A synchronization is running for this account. Cancel it or wait for it to finish before running a health scan.",
-    "scanRunning": "A health scan is running for this archive. Cancel it before changing the archive.",
     "exportWhileRunning": "Wait for the health scan to finish before exporting its report.",
     "noScan": "No health scan result is available for this account yet. Run a Quick Check or Full Check first."
   },
-
   "report": {
     "title": "Synchronization Report",
     "foldersProcessed": "Folders processed",
@@ -430,7 +406,6 @@
     "syncAgain": "Sync Again",
     "nothingToDo": "No new messages. Your archive is up to date."
   },
-
   "folders": {
     "title": "Folders",
     "allEmails": "All Emails",
@@ -451,7 +426,6 @@
       "Templates": "Templates"
     }
   },
-
   "list": {
     "page": "Page",
     "of": "of",
@@ -465,7 +439,6 @@
     "deleteSelected": "Delete selected",
     "selectHint": "Click or Ctrl-click to select messages, Shift-click to select a range. Select all covers the messages currently shown."
   },
-
   "filters": {
     "title": "Filters",
     "clear": "Clear",
@@ -482,7 +455,6 @@
     "subject": "Subject",
     "anyFolder": "All folders"
   },
-
   "analytics": {
     "period": "Period",
     "rangeAll": "All time",
@@ -585,7 +557,12 @@
     "noChart": "Nothing to save yet.",
     "invalidImage": "The chart image could not be saved.",
     "failed": "The analytics could not be computed.",
-    "byteUnits": ["B", "KB", "MB", "GB"],
+    "byteUnits": [
+      "B",
+      "KB",
+      "MB",
+      "GB"
+    ],
     "threadsTitle": "Conversations",
     "threadsPendingNote": "Conversation and response-time figures need the thread metadata of every message in this archive, read once from the stored EML headers. The read is resumable: closing or cancelling it picks up where it stopped.",
     "threadsRun": "Read thread metadata",
@@ -677,7 +654,6 @@
     "threadsMedianShort": "Median",
     "threadsPendingCount": "{n} of {total} message(s) not read yet"
   },
-
   "viewer": {
     "from": "From",
     "to": "To",
@@ -709,7 +685,6 @@
     "deleted": "{n} message(s) deleted from the local archive.",
     "deleteFilesFailed": "The messages were removed, but some archived files could not be deleted."
   },
-
   "empty": {
     "selectMessage": "Select a message to read it",
     "noAccountsTitle": "No email accounts configured",
@@ -722,7 +697,6 @@
     "emptyFolderTitle": "This folder is empty",
     "emptyFolderBody": "The selected folder does not contain any archived messages."
   },
-
   "export": {
     "done": "Excel report created.",
     "failed": "Excel export failed.",
@@ -731,7 +705,6 @@
     "contacts": "contacts •",
     "organizations": "organizations"
   },
-
   "reportDialog": {
     "title": "Create Report",
     "purposeTitle": "Report purpose",
@@ -800,7 +773,6 @@
     "draftsIncluded": "Drafts included",
     "appliedFolders": "All folders"
   },
-
   "update": {
     "title": "Update Available",
     "body": "A new version of MailDaan is available.",
@@ -851,7 +823,6 @@
     "stageLaunching": "Launching the installer… Windows may ask for permission to continue.",
     "alreadyInstalling": "The update is already being prepared. Wait for the installer to appear."
   },
-
   "common": {
     "close": "Close",
     "ok": "OK",
@@ -875,7 +846,6 @@
     "messagesPerSecond": "msg/s",
     "minutes": "min"
   },
-
   "security": {
     "inspect": "Security inspection",
     "screenTitle": "Email Security Inspector",
@@ -1022,7 +992,6 @@
     "statusMatch": "match",
     "statusMismatch": "mismatch"
   },
-
   "excel": {
     "sheetSummary": "Executive Summary",
     "sheetMessages": "Messages",
@@ -1122,7 +1091,6 @@
     "undated": "Undated",
     "noteUndated": "Messages with no stored date are listed under “Undated” so the monthly totals match the overall report total.",
     "bodyTruncated": "(truncated)",
-
     "sheetHealthFiles": "Files",
     "sheetHealthSync": "Synchronization",
     "sheetHealthFindings": "Findings",
@@ -1534,6 +1502,230 @@
     "largestConversationsTitle": "Largest conversations",
     "conversationsTitle": "Conversations",
     "sheetConversations": "Conversations",
-    "conversationsSheet": "Conversations and response times"
+    "conversationsSheet": "Conversations and response times",
+    "ceTitle": "MailDaan Contacts & Organizations",
+    "ceSheetSummary": "Summary",
+    "ceSheetSubjects": "Recurring subjects",
+    "ceSheetAssociations": "Explicitly stored associations",
+    "ceSheetDefinitions": "Definitions",
+    "ceEntity": "Entity",
+    "ceKind": "Member type",
+    "ceKindContact": "Contact",
+    "ceKindDomain": "Email domain",
+    "ceKindOrg": "Organization",
+    "ceOrganization": "Organization",
+    "ceValue": "Domain or address",
+    "ceSource": "Source",
+    "ceCreatedAt": "Stored at",
+    "ceMemberAddresses": "Member addresses",
+    "ceMemberDomains": "Member domains",
+    "ceStatus": "Relationship status",
+    "ceStatusBasis": "Status basis",
+    "ceStatusBasisText": "Recorded correspondence of the entire local archive",
+    "ceStatusActive": "Active",
+    "ceStatusInactive": "Inactive",
+    "ceStatusUnknown": "Unknown",
+    "ceDays": "days",
+    "ceRecordedMessages": "Recorded messages (all time, no scope)",
+    "ceRecordedFirst": "First recorded message",
+    "ceRecordedLast": "Latest recorded message",
+    "ceSubjectLiteral": "Subject (first recorded literal)",
+    "ceSubjectNormalized": "Subject (normalized key)",
+    "ceAssociationsSheet": "Explicitly stored associations",
+    "ceNoAssociations": "No explicit association is stored.",
+    "ceNoteNonAdditive": "Incoming and outgoing are reported per entity and are NOT additive across entities: one message can be incoming for one entity and outgoing for another. Never sum entity figures into an archive-wide total.",
+    "ceNoteStatus": "Active, inactive or unknown is computed from the latest RECORDED message over the configured inactivity threshold. The basis is the entire local archive, never the selected scope.",
+    "ceNotePublicProvider": "This domain is a public email provider shared by unrelated users; it is never an organization by itself.",
+    "ceNoteNoMembers": "This organization currently has no stored domain or contact association, so no message belongs to it yet.",
+    "ceNoteDomainAssociations": "A domain is never an organization by itself. The rows above repeat only this account's explicitly stored organization associations; nothing is inferred from the domain name or a public-provider list.",
+    "ceNoteContactAssociations": "The rows above repeat only this account's explicitly stored organization associations — through this address or its email domain. Nothing is inferred from a name similarity or a shared domain.",
+    "ceNoteOrgAssociations": "An organization consists exclusively of the domains and addresses stored here. Removing one association or deleting this organization never deletes a message, a contact or an attachment.",
+    "ceDefParticipantsTitle": "Shared participant definition",
+    "ceDefParticipants1": "An entity counts a message exactly once, no matter how many of its participants match: a message listing the same address twice, or spanning several members of one organization, contributes one message to that entity.",
+    "ceDefParticipants2": "The sender side contributes every non-draft message; the recipient side only messages the account actually sent. The account's own addresses and registered aliases are never entity members; other addresses on the account's own domain stay included.",
+    "ceDefParticipants3": "Incoming and outgoing are reported per entity and are NOT additive across entities: one message can be incoming for one entity and outgoing for another. Only the message total of one entity is internally consistent; never sum entity figures into an archive-wide total.",
+    "ceDefStatusTitle": "Relationship status",
+    "ceDefStatus1": "Active, inactive or unknown is computed from the latest RECORDED message of the entity over the configured inactivity threshold (default 90 days). The basis is the entire local archive, never the selected scope: a narrower period changes the counts, never the status.",
+    "ceDefStatus2": "Inactivity is a statement about locally recorded correspondence only — never about customers, relationships, opportunities or commercial intent. 'Unknown' means no dated message is recorded locally.",
+    "ceDefOrgsTitle": "Organizations",
+    "ceDefOrgs1": "An organization exists only as an explicitly stored local association of email domains and contact addresses. No organization is ever inferred from a domain, a display name, an address pattern or a subject line, and no public-provider domain is ever auto-associated.",
+    "ceDefOrgs2": "Deleting an organization removes only its association rows. Archived messages, contacts and attachment records are never touched, and the correspondence of the former members stays fully intact.",
+    "ceDefSubjectsTitle": "Recurring subjects",
+    "ceDefSubjects1": "Subjects are ranked by their normalized form (lower-cased, surrounding whitespace trimmed), so 'Hello' and '  hello ' join one entry — case and surrounding whitespace only, a 'Re:' prefix is never stripped. The displayed subject is always the alphabetically first recorded literal, never a reconstructed or generated subject. Messages without a recorded subject are excluded.",
+    "ceDefSubjects2": "Subject similarity never forms a conversation: conversations come only from the recorded Message-ID, In-Reply-To and References headers of the analytics workspace.",
+    "ceDefResponsesTitle": "Response times",
+    "ceDefResponses1": "The response figures reuse the verified pairing of the analytics workspace over this entity's scope. A response is attributable to the entity only when its sender belongs to the entity (or is the account); a reply from any other participant is counted apart, never adopted as the entity's response time.",
+    "ceDefResponses2": "An unmatched source is NOT confirmed unanswered — the reply may exist outside this archive or without recorded headers. Sample sizes are always reported alongside the statistics, and the aggregate figures describe the sample, never an average of medians.",
+    "ceDefAttachmentsTitle": "Attachments",
+    "ceDefAttachments1": "Attachment figures are recorded METADATA (filename, declared size, MIME type, recorded payload path). The available payload volume checks the existence of the recorded files only — no file is opened, hashed or read. Logical records and unique physical files are reported apart, and intentionally undownloaded attachments carry no payload path by design."
+  },
+  "contacts": {
+    "tabContacts": "Contacts",
+    "tabDomains": "Email Domains",
+    "tabOrgs": "Organizations",
+    "tabSubjects": "Recurring subjects",
+    "search": "Search",
+    "searchPlaceholder": "Name, address or domain…",
+    "sort": "Sort by",
+    "sortRecent": "Most recent message",
+    "sortMessages": "Most messages",
+    "sortFirst": "First recorded message",
+    "sortName": "Name",
+    "orgFilter": "Organization",
+    "orgAny": "Any",
+    "orgUnassociated": "Not associated",
+    "page": "Per page",
+    "inactive": "Inactive after",
+    "inactiveTitle": "Days without recorded correspondence",
+    "newOrg": "New organization",
+    "export": "Export profile",
+    "back": "Directory",
+    "subjectsTitle": "Recurring subjects",
+    "statusActive": "Active",
+    "statusInactive": "Inactive",
+    "statusUnknown": "Unknown",
+    "loading": "Loading…",
+    "dirBasis": "All folders, all time; drafts excluded. Status, first and last message cover the entire local archive.",
+    "computedIn": "computed in",
+    "entitiesContacts": "contacts",
+    "entitiesDomains": "email domains",
+    "entitiesOrgs": "organizations",
+    "entitiesTotal": "{n} entries",
+    "dirEmptyTitle": "Nothing recorded",
+    "dirEmptyBody": "No entity of this kind matches the current search and filters.",
+    "pageOf": "Page {n} of {m}",
+    "noAccount": "No account is configured yet.",
+    "colContact": "Contact",
+    "colContacts": "Contacts",
+    "colDomain": "Email domain",
+    "colOrg": "Organization",
+    "colOrgs": "Organizations",
+    "colName": "Name",
+    "colMembers": "Members",
+    "colMembersCount": "Members",
+    "colFirst": "First recorded",
+    "colLast": "Last recorded",
+    "colConvFirst": "First",
+    "colConvLast": "Last",
+    "colStatus": "Status",
+    "colType": "Type",
+    "colActions": "Actions",
+    "colSubject": "Subject",
+    "colSubjectKey": "Subject (normalized key)",
+    "colSubjectLiteral": "Subject (first recorded literal)",
+    "colFile": "File",
+    "colSize": "Size",
+    "colMessage": "Message",
+    "colSpan": "Span",
+    "colSample": "Sample",
+    "colMedian": "Median",
+    "colMean": "Mean",
+    "colP90": "90th percentile",
+    "unnamedContact": "no display name recorded",
+    "tagProvider": "Public provider",
+    "tagOrgDomain": "Organization domain",
+    "tagCustom": "Custom domain",
+    "kindContact": "Contact",
+    "kindDomain": "Email domain",
+    "kindOrg": "Organization",
+    "memberAddresses": "member addresses",
+    "memberDomains": "member domains",
+    "members": "addresses",
+    "domains": "domains",
+    "recordedAll": "Recorded: {first} – {last} • {n} messages (entire local archive)",
+    "thresholdLabel": "inactive after {n} days",
+    "untitledOrg": "(untitled organization)",
+    "unnamed": "unnamed",
+    "openProfile": "Open profile",
+    "openOrg": "Open organization profile",
+    "openFromMessage": "Open contact profile",
+    "showMessages": "Show messages",
+    "kpiTotal": "Messages in scope",
+    "kpiAttVolume": "Known attachment volume",
+    "kpiMembers": "Member addresses",
+    "kpiDomains": "Member domains",
+    "kpiDrillTotal": "Messages of this entity",
+    "kpiDrillIncoming": "Incoming messages of this entity",
+    "kpiDrillOutgoing": "Outgoing messages of this entity",
+    "kpiDrillUndated": "Undated messages of this entity",
+    "kpiDrillAttachments": "Messages of this entity with attachments",
+    "cardRecorded": "Recorded correspondence (all time)",
+    "cardBasis": "Basis",
+    "recordedMessages": "Messages",
+    "recordedFirst": "First recorded",
+    "recordedLast": "Last recorded",
+    "statusBasis": "Status",
+    "cardNames": "Recorded names",
+    "cardAssociations": "Explicitly stored organizations",
+    "cardMembers": "Stored members",
+    "cardNotes": "Basis and limitations",
+    "noOrg": "—",
+    "noAssociationsNote": "No organization association is stored for this entity. Associations are made by hand in the organization directory; nothing is ever inferred.",
+    "associationsNote": "An association may exist through this address or this address's email domain; both are listed once per organization. Only stored associations appear — never an inference from a domain or a name.",
+    "noMembersNote": "No domain or contact is stored for this organization yet. Add one below — nothing is inferred from a domain or a name.",
+    "addMemberPlaceholder": "address@example.com or example.com",
+    "addMemberNote": "The account's own addresses and registered aliases can never become members. Removing a member or deleting this organization never deletes a message, a contact or an attachment.",
+    "noteNonAdditive": "Incoming and outgoing are per entity and NOT additive across entities: one message can be incoming for one entity and outgoing for another. Never sum entity figures into an archive-wide total.",
+    "noteStatus": "Active / inactive / unknown describes locally recorded correspondence only — never customers, relationships or commercial intent. The status covers the entire local archive, not the selected period.",
+    "notePublicProvider": "This domain is a public email provider shared by unrelated users; it is never an organization by itself, and it was never auto-associated.",
+    "noteNoMembers": "This organization currently has no stored domain or contact association, so no message belongs to it yet.",
+    "noSubjects": "No recorded subject in this scope.",
+    "subjectsNote": "Ranked by the normalized subject (lower-cased, trimmed); the shown text is the alphabetically first recorded literal. Subject similarity never forms a conversation — click a row to list its messages.",
+    "noSubject": "no subject",
+    "sectionLoading": "Loading this section…",
+    "convLinked": "Messages with recorded linkage",
+    "convConversations": "Conversations",
+    "convSingletons": "Single-message threads",
+    "convAvgSize": "Average size",
+    "convAvgParticipants": "Average participants",
+    "convIncomingOnly": "No outgoing participation",
+    "convNote": "Conversations are reconstructed only from the recorded Message-ID, In-Reply-To and References headers — never from subject similarity. A contested identifier forms no conversation; messages without recorded linkage are reported apart.",
+    "topConversations": "Largest conversations",
+    "respPairs": "Verified response pairs",
+    "respYours": "Your replies",
+    "respTheirs": "Entity replies",
+    "respOutside": "Replies from outside the entity",
+    "respOutsideNote": "(counted apart)",
+    "respBySide": "Response times by side",
+    "respAll": "All pairs",
+    "respCoverage": "Coverage",
+    "respEligible": "Eligible sources",
+    "respEligibleYours": "Your eligible",
+    "respEligibleTheirs": "Entity eligible",
+    "respUnmatched": "Unmatched sources",
+    "respNote1": "The pairing reuses the verified response analytics of the analytics workspace over this entity's scope. A response is attributable to the entity only when its sender belongs to the entity (or is the account); a reply from any other participant is counted apart, never adopted as the entity's response time.",
+    "respNote2": "An unmatched source is NOT confirmed unanswered — the reply may exist outside this archive or without recorded headers. Sample sizes are always reported next to the statistics; the figures describe the sample, never an average of medians.",
+    "attSummary": "Recorded attachment metadata",
+    "attRecords": "Attachment records",
+    "attMessages": "Messages with attachments",
+    "attMetadataVolume": "Known metadata volume",
+    "attPayloadVolume": "Available payload volume",
+    "attPayloadFiles": "Available payload files",
+    "attNote": "Attachment figures are recorded METADATA (filename, declared size, MIME type, recorded payload path). The available volume checks the existence of the recorded files only — no file is opened, hashed or read. Logical records and unique physical files are reported apart; intentionally undownloaded attachments carry no payload path by design.",
+    "threadsNote": "The conversations and response-time figures of this profile need the thread metadata of the archive, read once from the stored EML headers. The read is resumable: closing or cancelling it picks up where it stopped.",
+    "threadsCount": "{done} of {total}",
+    "orgEditorTitleNew": "New organization",
+    "orgEditorTitleEdit": "Edit organization",
+    "orgName": "Name",
+    "orgNote": "Note (optional)",
+    "orgNamePlaceholder": "e.g. Globex Corp",
+    "orgCreate": "Create",
+    "orgEditorNote": "An organization exists only as the domains and addresses stored here. Nothing is inferred from a domain, a display name or an address pattern, and no public-provider domain is ever auto-associated.",
+    "orgDeleteConfirm": "Delete this organization and only its local association rows? Archived messages, contacts and attachment records are never touched; the correspondence of the former members stays fully intact.",
+    "backToContacts": "Back to contacts",
+    "drillFromContacts": "Contacts & Organizations",
+    "notFoundTitle": "Entity not found",
+    "notFoundBody": "This entity is not recorded in this account's archive (anymore).",
+    "failed": "The Contacts & Organizations workspace could not load this account's data.",
+    "notFound": "This entity is not recorded in this account's archive.",
+    "invalidEntity": "This entity cannot be opened: its identifier is not valid.",
+    "invalidThreshold": "The inactivity threshold must be a whole number of days between 1 and 3650.",
+    "errNameTaken": "An organization with this name already exists.",
+    "errInvalidValue": "This value is not a valid email address or domain.",
+    "errOwnAddress": "The account's own address or a registered alias cannot become an organization member.",
+    "errUnknownOrg": "This organization no longer exists in this account's directory.",
+    "errFailed": "The organization directory could not be changed.",
+    "sharedProvider": "Shared provider",
+    "noteSharedProviderDomain": "One or more stored domains of this organization are shared public email providers. Such a domain never expands the membership to its unrelated users: only the explicitly associated contact addresses are members through it."
   }
 }

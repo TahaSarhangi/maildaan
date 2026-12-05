@@ -2951,7 +2951,467 @@ def build_analytics_report(payload, lang, account, path) -> dict:
     }
 
 
-# ------------------------------------------------------------------ health
+# ------------------------------------------------- contact & organization entity
+
+
+def _entity_kind_label(identity, style):
+    """Localized name of one entity kind."""
+    t = style.t
+    return {
+        "contact": t.get("ceKindContact", "Contact"),
+        "domain": t.get("ceKindDomain", "Email domain"),
+        "org": t.get("ceKindOrg", "Organization"),
+    }.get((identity or {}).get("kind")) or ""
+
+
+def _write_entity_summary(wb, style, payload, scope_label, account_label,
+                          generated):
+    """Summary sheet of one entity profile: identity, relationship status,
+    the scope counts, the all-time recorded figures and the notes."""
+    t = style.t
+    identity = payload["identity"]
+    kpis = payload["kpis"]
+    recorded = payload.get("recorded") or {}
+    attachments = payload.get("attachments") or {}
+    ws = wb.create_sheet(t.get("ceSheetSummary", "Summary"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 6
+    row = _title_block(ws, style, [
+        t.get("ceTitle", "MailDaan Contacts & Organizations"),
+        f"{_entity_kind_label(identity, style)}",
+        f"{t.get('account', 'Account')}: {account_label}",
+        f"{t.get('generatedAt', 'Generated')}: {generated}",
+        f"{t.get('scope', 'Scope')}: {scope_label}",
+    ], ncols)
+
+    status_key = (payload.get("status") or "unknown")
+    status_label = {
+        "active": t.get("ceStatusActive", "Active"),
+        "inactive": t.get("ceStatusInactive", "Inactive"),
+        "unknown": t.get("ceStatusUnknown", "Unknown"),
+    }.get(status_key, status_key)
+    meta_size, _u, meta_fmt = human_size(
+        attachments.get("metadata_bytes") or 0)
+    first_seen = recorded.get("first_seen") or "—"
+    last_seen = recorded.get("last_seen") or "—"
+    if style.fa:
+        first_seen = jalali_text(recorded.get("first_seen"),
+                                 with_time=False) or first_seen
+        last_seen = jalali_text(recorded.get("last_seen"),
+                                with_time=False) or last_seen
+    metrics = [
+        (t.get("ceEntity", "Entity"),
+         (identity.get("name") or identity.get("display_name")
+          or identity.get("email") or identity.get("domain") or ""), False),
+        (t.get("ceStatus", "Relationship status"),
+         f"{status_label} ({payload.get('inactive_days', 90)} "
+         f"{t.get('ceDays', 'days')})", False),
+        (t.get("ceStatusBasis", "Status basis"),
+         t.get("ceStatusBasisText",
+               "Recorded correspondence of the entire local archive"), False),
+        (t.get("totalMessages", "Total matching messages"), kpis["total"],
+         True),
+        (t.get("incoming", "Incoming"), kpis["incoming"], True),
+        (t.get("outgoing", "Outgoing"), kpis["outgoing"], True),
+        (t.get("drafts", "Drafts"), kpis["drafts"], True),
+        (t.get("undated", "Undated"), kpis["undated"], True),
+        (t.get("ceMemberAddresses", "Member addresses"),
+         identity.get("member_count") or 0, True),
+        (t.get("ceMemberDomains", "Member domains"),
+         identity.get("member_domain_count") or 0, True),
+        (t.get("attachments", "Attachments"), attachments.get("attachments")
+         or 0, True),
+        (t.get("attachmentMetadataVolume", "Known attachment metadata volume"),
+         meta_size, True, meta_fmt),
+        (t.get("ceRecordedMessages",
+               "Recorded messages (all time, no scope)"),
+         recorded.get("messages") or 0, True),
+        (t.get("ceRecordedFirst", "First recorded message"),
+         first_seen, False),
+        (t.get("ceRecordedLast", "Latest recorded message"),
+         last_seen, False),
+    ]
+    row = _section(ws, row, t.get("metricsTitle", "Key metrics"), style, ncols)
+    for label, value, is_number, *fmt in metrics:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number,
+                      num_fmt=(fmt[0] if fmt else "#,##0"))
+
+    comparison = payload.get("comparison") or {}
+    if comparison.get("enabled"):
+        row += 1
+        row = _section(ws, row,
+                       t.get("comparisonTitle", "Period comparison"),
+                       style, ncols)
+        _write_header(ws, row, [
+            t.get("metric", "Metric"),
+            t.get("periodCurrent", "Current period"),
+            t.get("periodPrevious", "Previous period"),
+            t.get("periodChange", "Change"),
+            t.get("periodChangePct", "Change %"),
+        ], style)
+        row += 1
+        labels = [
+            ("total", t.get("totalMessages", "Messages")),
+            ("incoming", t.get("incoming", "Incoming")),
+            ("outgoing", t.get("outgoing", "Outgoing")),
+            ("undated", t.get("undated", "Undated")),
+            ("correspondents", t.get("uniqueCorrespondents",
+                                     "Unique correspondents")),
+            ("domains", t.get("uniqueDomains", "Relevant email domains")),
+        ]
+        current, previous = comparison["current"], comparison["previous"]
+        changes = comparison["changes"]
+        for key, label in labels:
+            _value_cell(ws, row, 1, label, style, bold=True)
+            _value_cell(ws, row, 2, current.get(key, 0), style,
+                        num=True, center=True)
+            _value_cell(ws, row, 3, previous.get(key, 0), style,
+                        num=True, center=True)
+            change = changes.get(key) or {}
+            delta = change.get("delta", 0)
+            _value_cell(ws, row, 4, f"{delta:+d}" if delta else "0",
+                        style, center=True)
+            percent = change.get("percent")
+            _value_cell(ws, row, 5,
+                        "—" if percent is None else f"{percent:+.1f}%",
+                        style, center=True)
+            row += 1
+        _value_cell(ws, row, 1,
+                    f"{t.get('periodCurrent', 'Current period')}: "
+                    f"{comparison['current_period'][0]} – "
+                    f"{comparison['current_period'][1]}    "
+                    f"{t.get('periodPrevious', 'Previous period')}: "
+                    f"{comparison['previous_period'][0]} – "
+                    f"{comparison['previous_period'][1]}", style)
+        row += 1
+
+    row += 1
+    row = _section(ws, row, t.get("infoNotes", "Notes"), style, ncols)
+    notes = [t.get("ceNoteNonAdditive", ""),
+             t.get("ceNoteStatus", "")]
+    if kpis["undated"]:
+        notes.append(t.get("noteUndated", ""))
+    if kpis["incomplete"]:
+        notes.append(t.get("noteIncomplete",
+                           "Some messages of this scope were archived without "
+                           "full metadata; their attachment data may be missing "
+                           "even though the original email had attachments."))
+    if "public_provider" in (payload.get("notes") or []):
+        notes.append(t.get("ceNotePublicProvider",
+                           "This domain is a public email provider shared by "
+                           "unrelated users; it is never an organization by "
+                           "itself."))
+    if "no_members" in (payload.get("notes") or []):
+        notes.append(t.get("ceNoteNoMembers",
+                           "This organization currently has no stored domain "
+                           "or contact association, so no message belongs to "
+                           "it yet."))
+    for note in notes:
+        if not note:
+            continue
+        row = _note_row(ws, row, note, style, ncols)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_entity_subjects(wb, style, payload):
+    """Recurring-subjects sheet of one entity profile.
+
+    Ranking by the normalized subject (lower-cased, trimmed) with the
+    alphabetically first recorded literal as its display form, so ' Hello '
+    and 'hello' share one row — case and surrounding whitespace only, a
+    'Re:' prefix is never stripped — and the shown text is always one that
+    was actually recorded. Messages without a recorded subject are
+    excluded; subject similarity never forms a conversation.
+    """
+    t = style.t
+    ws = wb.create_sheet(t.get("ceSheetSubjects", "Recurring subjects"))
+    headers = [t.get("ceSubjectLiteral", "Subject (first recorded literal)"),
+               t.get("ceSubjectNormalized", "Subject (normalized key)"),
+               t.get("messagesCount", "Messages")]
+    row = 1
+    _write_header(ws, row, headers, style)
+    row += 1
+    for item in payload.get("subjects") or []:
+        _value_cell(ws, row, 1, item.get("subject") or "", style)
+        _value_cell(ws, row, 2, item.get("subject_key") or "", style,
+                    ltr=True)
+        _value_cell(ws, row, 3, item.get("messages") or 0, style,
+                    num=True, center=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, [60, 46, 14])
+    return ws
+
+
+def _write_entity_associations(wb, style, payload):
+    """Associations sheet of one entity profile.
+
+    For an organization: its explicitly stored domains and contact
+    addresses. For a contact or domain: the organizations it is explicitly
+    associated with. Every row shows the recorded source ('user' = stored
+    by hand); no association is ever inferred.
+    """
+    t = style.t
+    identity = payload["identity"]
+    ws = wb.create_sheet(t.get("ceSheetAssociations", "Associations"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 5
+    row = _title_block(ws, style, [
+        t.get("ceTitle", "MailDaan Contacts & Organizations"),
+        t.get("ceAssociationsSheet", "Explicitly stored associations"),
+    ], ncols)
+    rows = []
+    for a in payload.get("associations") or []:
+        rows.append([
+            (a.get("org_name") or identity.get("name") or "",
+             {"bold": True}),
+            (t.get("ceKindDomain", "Email domain")
+             if a.get("kind") == "domain" else t.get("ceKindContact",
+                                                     "Contact"),
+             {"center": True}),
+            (a.get("value") or "", {"ltr": True}),
+            (a.get("source") or "", {"ltr": True}),
+            (a.get("created_at") or "", {"ltr": True}),
+        ])
+    if identity.get("kind") == "domain":
+        note = t.get("ceNoteDomainAssociations",
+                     "A domain is never an organization by itself. The rows "
+                     "above repeat only this account's explicitly stored "
+                     "organization associations; nothing is inferred from "
+                     "the domain name or a public-provider list.")
+    elif identity.get("kind") == "contact":
+        note = t.get("ceNoteContactAssociations",
+                     "The rows above repeat only this account's explicitly "
+                     "stored organization associations — through this "
+                     "address or its email domain. Nothing is inferred from "
+                     "a name similarity or a shared domain.")
+    else:
+        note = t.get("ceNoteOrgAssociations",
+                     "An organization consists exclusively of the domains "
+                     "and addresses stored here. Removing one association "
+                     "or deleting this organization never deletes a "
+                     "message, a contact or an attachment.")
+    if not rows:
+        row = _note_row(ws, row, t.get("ceNoAssociations",
+                                       "No explicit association is stored."),
+                        style, ncols)
+    else:
+        row = _simple_table(
+            ws, row,
+            [t.get("ceOrganization", "Organization"),
+             t.get("ceKind", "Member type"),
+             t.get("ceValue", "Domain or address"),
+             t.get("ceSource", "Source"),
+             t.get("ceCreatedAt", "Stored at")],
+            rows, style, [30, 18, 36, 12, 20], height=22)
+    row += 1
+    row = _note_row(ws, row, note, style, ncols, height=44)
+    return ws
+
+
+def _write_entity_definitions(wb, style, payload):
+    """Definitions and limitations sheet of one entity workbook.
+
+    One place where every figure of the entity workbook is defined: the
+    shared participant definition, the deduplicated and non-additive
+    counts, the relationship status basis, the explicit-only organization
+    model, the subject normalization and the response pairing policy.
+    """
+    t = style.t
+    ws = wb.create_sheet(t.get("ceSheetDefinitions", "Definitions"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 8
+    row = _title_block(ws, style, [
+        t.get("ceTitle", "MailDaan Contacts & Organizations"),
+        t.get("definitionsSheet", "Definitions and limitations"),
+    ], ncols)
+    sections = [
+        (t.get("ceDefParticipantsTitle",
+               "Shared participant definition"), [
+            t.get("ceDefParticipants1",
+                  "An entity counts a message exactly once, no matter how "
+                  "many of its participants match: a message listing the "
+                  "same address twice, or spanning several members of one "
+                  "organization, contributes one message to that entity."),
+            t.get("ceDefParticipants2",
+                  "The sender side contributes every non-draft message; the "
+                  "recipient side only messages the account actually sent. "
+                  "The account's own addresses and registered aliases are "
+                  "never entity members; other addresses on the account's "
+                  "own domain stay included."),
+            t.get("ceDefParticipants3",
+                  "Incoming and outgoing are reported per entity and are "
+                  "NOT additive across entities: one message can be "
+                  "incoming for one entity and outgoing for another. Only "
+                  "the message total of one entity is internally "
+                  "consistent; never sum entity figures into an "
+                  "archive-wide total."),
+        ]),
+        (t.get("ceDefStatusTitle", "Relationship status"), [
+            t.get("ceDefStatus1",
+                  "Active, inactive or unknown is computed from the latest "
+                  "RECORDED message of the entity over the configured "
+                  "inactivity threshold (default 90 days). The basis is the "
+                  "entire local archive, never the selected scope: a "
+                  "narrower period changes the counts, never the status."),
+            t.get("ceDefStatus2",
+                  "Inactivity is a statement about locally recorded "
+                  "correspondence only — never about customers, "
+                  "relationships, opportunities or commercial intent. "
+                  "'Unknown' means no dated message is recorded locally."),
+        ]),
+        (t.get("ceDefOrgsTitle", "Organizations"), [
+            t.get("ceDefOrgs1",
+                  "An organization exists only as an explicitly stored "
+                  "local association of email domains and contact "
+                  "addresses. No organization is ever inferred from a "
+                  "domain, a display name, an address pattern or a subject "
+                  "line, and no public-provider domain is ever "
+                  "auto-associated."),
+            t.get("ceDefOrgs2",
+                  "Deleting an organization removes only its association "
+                  "rows. Archived messages, contacts and attachment records "
+                  "are never touched, and the correspondence of the former "
+                  "members stays fully intact."),
+        ]),
+        (t.get("ceDefSubjectsTitle", "Recurring subjects"), [
+            t.get("ceDefSubjects1",
+                  "Subjects are ranked by their normalized form "
+                  "(lower-cased, surrounding whitespace trimmed), so "
+                  "'Hello' and '  hello ' join one entry — case and "
+                  "surrounding whitespace only, a 'Re:' prefix is never "
+                  "stripped. The displayed subject is always the "
+                  "alphabetically first recorded literal, never a "
+                  "reconstructed or generated subject. Messages without a "
+                  "recorded subject are excluded."),
+            t.get("ceDefSubjects2",
+                  "Subject similarity never forms a conversation: "
+                  "conversations come only from the recorded Message-ID, "
+                  "In-Reply-To and References headers of the analytics "
+                  "workspace."),
+        ]),
+        (t.get("ceDefResponsesTitle", "Response times"), [
+            t.get("ceDefResponses1",
+                  "The response figures reuse the verified pairing of the "
+                  "analytics workspace over this entity's scope. A response "
+                  "is attributable to the entity only when its sender "
+                  "belongs to the entity (or is the account); a reply from "
+                  "any other participant is counted apart, never adopted "
+                  "as the entity's response time."),
+            t.get("ceDefResponses2",
+                  "An unmatched source is NOT confirmed unanswered — the "
+                  "reply may exist outside this archive or without recorded "
+                  "headers. Sample sizes are always reported alongside the "
+                  "statistics, and the aggregate figures describe the "
+                  "sample, never an average of medians."),
+        ]),
+        (t.get("ceDefAttachmentsTitle", "Attachments"), [
+            t.get("ceDefAttachments1",
+                  "Attachment figures are recorded METADATA (filename, "
+                  "declared size, MIME type, recorded payload path). The "
+                  "available payload volume checks the existence of the "
+                  "recorded files only — no file is opened, hashed or "
+                  "read. Logical records and unique physical files are "
+                  "reported apart, and intentionally undownloaded "
+                  "attachments carry no payload path by design."),
+        ]),
+        (t.get("defTimeTitle", "Local time"), [
+            t.get("defTime1",
+                  "All dates and hours are local wall-clock times of the "
+                  "operating-system timezone, daylight saving included: a "
+                  "day boundary always falls on local midnight."),
+        ]),
+    ]
+    for title, items in sections:
+        if not title:
+            continue
+        row = _section(ws, row, title, style, ncols)
+        for item in items:
+            if not item:
+                continue
+            lines = max(1, (len(item) + 95) // 96)
+            row = _note_row(ws, row, item, style, ncols,
+                            height=16 * lines + 8)
+        row += 1
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def build_entity_report(payload, lang, account, path) -> dict:
+    """Create one Contact & Organization entity Excel workbook at `path`.
+
+    Reuses the report worksheet helpers, the style system and the analytics
+    sheet writers: the activity, conversations, response-times and detailed
+    attachment sheets are the very writers of the analytics workbook, so the
+    numbers and their wording can never drift between the two workspaces. The
+    numbers are the profile payload itself — computed once by SQLite
+    aggregation — so the workbook can never disagree with the workspace.
+    """
+    payload = payload or {}
+    style = Style(lang)
+    t = style.t
+    cfg = payload.get("scope") or {}
+    kpis = payload.get("kpis") or {}
+    locale = load_locale(lang)
+    scope_label = scope_description(cfg, locale, account)
+    if cfg.get("party"):
+        scope_label += f" • {t.get('party', 'Correspondent')}: {cfg['party']}"
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    generated = (jalali_text(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                 if style.fa else dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    account_label = (account or {}).get("display_name") \
+        or (account or {}).get("email") or ""
+    _write_entity_summary(wb, style, payload, scope_label, account_label,
+                          generated)
+    if payload.get("activity"):
+        _write_analytics_activity(wb, style, payload)
+    if payload.get("subjects"):
+        _write_entity_subjects(wb, style, payload)
+    _write_entity_associations(wb, style, payload)
+    if (payload.get("threads") or {}).get("conversations"):
+        _write_analytics_conversations(wb, style, payload)
+    if (payload.get("threads") or {}).get("replies"):
+        _write_analytics_responses(wb, style, payload)
+    if payload.get("attachments_detail"):
+        _write_analytics_attachments_detail(wb, style, payload)
+    _write_entity_definitions(wb, style, payload)
+
+    if kpis.get("total") == 0:
+        ws = wb.create_sheet(t.get("noData", "No data")[:31])
+        ws.sheet_view.rightToLeft = style.rtl
+        cell = ws.cell(row=1, column=1, value=t.get("noData", "No data"))
+        cell.font = style.title
+        cell.alignment = Alignment(horizontal=style.text_align)
+
+    wb.save(path)
+    attachments = payload.get("attachments") or {}
+    return {
+        "path": path,
+        "entity": (payload.get("identity") or {}).get("key"),
+        "kind": (payload.get("identity") or {}).get("kind"),
+        "messages": kpis.get("total") or 0,
+        "incoming": kpis.get("incoming") or 0,
+        "outgoing": kpis.get("outgoing") or 0,
+        "drafts": kpis.get("drafts") or 0,
+        "attachments": attachments.get("attachments") or 0,
+        "conversations": (((payload.get("threads") or {}).get(
+            "conversations") or {}).get("conversations")) or 0,
+        "sheets": [ws.title for ws in wb.worksheets],
+    }
+
+
+
 
 
 def _health_pascal(value) -> str:

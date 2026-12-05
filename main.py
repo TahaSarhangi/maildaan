@@ -23,6 +23,7 @@ import accounts
 import applock
 import analytics
 import config
+import contacts
 import dialogs
 import email_export
 import export
@@ -161,6 +162,8 @@ class AppApi:
             "pending_update_version": self.settings.get("pending_update_version"),
             "lock_enabled": self.lock.enabled,
             "locked": self._locked(),
+            "contact_inactive_days": self.settings.get("contact_inactive_days")
+            or 90,
         }
 
     def unlock(self, password):
@@ -1637,6 +1640,222 @@ class AppApi:
             return {"error_key": "export.failed",
                     "error_detail": str(exc)}
         return {"ok": True, "path": target}
+
+    # ------------------------------------------ contacts & organizations
+    #
+    # The Contacts & Organizations workspace: one directory plus one profile
+    # per entity (contact, email domain, explicitly stored organization),
+    # the local organization directory edits and the bilingual entity
+    # workbook. Every endpoint resolves the active account and aggregates
+    # only its own archive under the app lock, so a figure can never cross
+    # accounts; nothing touches IMAP and no message body is ever read.
+
+    @staticmethod
+    def _contact_inactive_days(settings):
+        """Configured inactivity threshold (days, default 90)."""
+        try:
+            days = int((settings or {}).get("contact_inactive_days") or 90)
+        except (TypeError, ValueError):
+            days = 90
+        return days if days > 0 else 90
+
+    @requires_unlock
+    @user_facing
+    def contactsDirectory(self, options_json):
+        """One page of the selected entity directory of the active account.
+
+        The counts reuse the analytics scope (period, folders, direction,
+        drafts handling) and the shared participant definition, so the
+        directory reconciles with the analytics rankings of the same scope;
+        see contacts.directory.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        days = self._contact_inactive_days(config.load_settings())
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.directory(
+                    db, account, options.get("scope") or {}, options,
+                    inactive_days=days)
+        except Exception as exc:
+            logger.error("contacts directory failed\n%s",
+                         traceback.format_exc())
+            return {"error_key": "contacts.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def contactsProfile(self, options_json):
+        """One entity profile of the active account (overview plus the
+        requested on-demand sections), see contacts.profile."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        days = self._contact_inactive_days(config.load_settings())
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.profile(
+                    db, account, str(options.get("kind") or "contact"),
+                    options.get("key") or "", options.get("scope") or {},
+                    sections=options.get("sections"),
+                    archive_root=paths["root"], inactive_days=days,
+                    limit=int(options.get("limit") or 10))
+        except KeyError:
+            return {"error_key": "contacts.notFound"}
+        except ValueError as exc:
+            return {"error_key": "contacts.invalidEntity",
+                    "error_detail": str(exc)}
+        except Exception as exc:
+            logger.error("contacts profile failed\n%s",
+                         traceback.format_exc())
+            return {"error_key": "contacts.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def contactsExport(self, options_json):
+        """Excel workbook of one entity profile (native Save As).
+
+        The workbook covers EVERY profile section, not just the tab the
+        user happens to be viewing: the on-demand 'sections' key bounds the
+        live profile, never the exported workbook.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "export.failed"}
+        options = self._parse_options(options_json)
+        options.pop("sections", None)
+        lang = self._analytics_lang(options)
+        days = self._contact_inactive_days(config.load_settings())
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = dialogs.save_dialog(
+            "MailDaan", f"maildaan-contacts-{stamp}.xlsx", extension="xlsx")
+        if not target:
+            return None
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                payload = contacts.profile(
+                    db, account, str(options.get("kind") or "contact"),
+                    options.get("key") or "", options.get("scope") or {},
+                    sections=None, archive_root=paths["root"],
+                    inactive_days=days, limit=int(options.get("limit") or 10))
+            summary = export.build_entity_report(payload, lang, account,
+                                                 target)
+        except KeyError:
+            return {"error_key": "contacts.notFound"}
+        except Exception as exc:
+            logger.error("contacts export failed\n%s", traceback.format_exc())
+            return {"error_key": "export.failed",
+                    "error_detail": str(exc)}
+        return summary
+
+    @requires_unlock
+    @user_facing
+    def orgDirectoryCreate(self, name, note=""):
+        """Create one explicitly associated organization."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.org_create(db, name, note)
+        except Exception as exc:
+            logger.error("org create failed\n%s", traceback.format_exc())
+            return {"ok": False, "error": "failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def orgDirectoryUpdate(self, org_id, name, note=""):
+        """Rename and/or re-note one organization."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.org_update(db, int(org_id or 0),
+                                           name if name is not None else None,
+                                           note)
+        except Exception as exc:
+            logger.error("org update failed\n%s", traceback.format_exc())
+            return {"ok": False, "error": "failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def orgDirectoryDelete(self, org_id):
+        """Delete one organization and ONLY its local associations.
+
+        Archived messages, contacts and attachment records are never
+        touched; the workspace refreshes its directories afterwards.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.org_delete(db, int(org_id or 0))
+        except Exception as exc:
+            logger.error("org delete failed\n%s", traceback.format_exc())
+            return {"ok": False, "error": "failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def orgDirectoryAssociate(self, org_id, kind, value):
+        """Store one domain or contact association. The account's own
+        addresses and registered aliases are rejected as members."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.org_associate(db, int(org_id or 0),
+                                              str(kind or ""), str(value or ""),
+                                              account)
+        except Exception as exc:
+            logger.error("org associate failed\n%s", traceback.format_exc())
+            return {"ok": False, "error": "failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def orgDirectoryDissociate(self, org_id, kind, value):
+        """Remove one stored association; the matched messages stay."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return contacts.org_dissociate(db, int(org_id or 0),
+                                                str(kind or ""),
+                                                str(value or ""))
+        except Exception as exc:
+            logger.error("org dissociate failed\n%s", traceback.format_exc())
+            return {"ok": False, "error": "failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def setContactInactiveDays(self, days):
+        """Store the configured inactivity threshold of the workspace.
+
+        The classification itself is recomputed on demand from the recorded
+        dates, so the new threshold applies from the next directory or
+        profile request; nothing needs to be invalidated on disk.
+        """
+        try:
+            value = int(days)
+        except (TypeError, ValueError):
+            return {"error_key": "contacts.invalidThreshold"}
+        if not (1 <= value <= 3650):
+            return {"error_key": "contacts.invalidThreshold"}
+        config.update_settings(lambda s: s.update(
+            contact_inactive_days=value))
+        return {"ok": True, "days": value}
 
     # ------------------------------------------------------- organization
     #

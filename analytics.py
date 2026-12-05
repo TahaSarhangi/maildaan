@@ -84,7 +84,7 @@ def normalize_scope_cfg(scope_cfg):
     return cfg
 
 
-def _parse_day(value, end_of_day):
+def parse_day(value, end_of_day):
     """Epoch seconds of a 'YYYY-MM-DD' boundary in the local timezone.
 
     Mirrors export.resolve_scope: an incomplete custom range keeps that
@@ -103,7 +103,7 @@ def resolve_scope(scope_cfg):
     return scope
 
 
-def _resolve_granularity(granularity, kpis):
+def resolve_granularity(granularity, kpis):
     """Concrete bucket width: user choice, or one that fits the dated span."""
     if granularity in ("day", "month", "year"):
         return granularity
@@ -119,7 +119,7 @@ def _resolve_granularity(granularity, kpis):
     return "year"
 
 
-def _comparison_windows(scope_cfg):
+def comparison_windows(scope_cfg):
     """Equal-length adjacent LOCAL-day windows of the selected range.
 
     Returns (current_from, current_to, previous_from, previous_to) or None
@@ -137,8 +137,8 @@ def _comparison_windows(scope_cfg):
     elif rng == "year":
         frm = export.local_days_ago_epoch(365)
     elif rng == "custom":
-        frm = _parse_day((scope_cfg or {}).get("date_from"), False)
-        to = _parse_day((scope_cfg or {}).get("date_to"), True)
+        frm = parse_day((scope_cfg or {}).get("date_from"), False)
+        to = parse_day((scope_cfg or {}).get("date_to"), True)
         if frm is None or to is None or to < frm:
             return None
         width = to - frm + 1
@@ -148,7 +148,7 @@ def _comparison_windows(scope_cfg):
     return frm, now, frm - (now - frm + 1), frm - 1
 
 
-def _window_metrics(db, table, own):
+def window_metrics(db, table, own):
     """Volume metrics of one comparison window."""
     kpis = db.analytics_kpis(table)
     counts = db.analytics_participant_counts(table, own)
@@ -162,7 +162,7 @@ def _window_metrics(db, table, own):
     }
 
 
-def _changes(current, previous):
+def changes(current, previous):
     """Absolute and percentage change per metric.
 
     Percentage change is omitted (null) when the previous value is zero —
@@ -221,7 +221,7 @@ def _enrich_network_nodes(network):
     return network
 
 
-def _window_dates(frm, to):
+def window_dates(frm, to):
     """YYYY-MM-DD boundaries of one comparison window, in local time."""
     fmt = "%Y-%m-%d"
     return (time.strftime(fmt, time.localtime(frm)),
@@ -295,7 +295,7 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
                                 direction, include_drafts)
     kpis = db.analytics_kpis(SCOPE_TABLE)
     counts = db.analytics_participant_counts(SCOPE_TABLE, own)
-    resolved = _resolve_granularity(granularity, kpis)
+    resolved = resolve_granularity(granularity, kpis)
     activity = db.analytics_activity(SCOPE_TABLE, resolved)
     correspondents = _enrich_correspondents(
         db.analytics_correspondents(SCOPE_TABLE, own, int(limit)))
@@ -361,7 +361,7 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
     # over an equal-length, adjacent interval. Computed on a second
     # temporary scope so the figures reuse the identical aggregation.
     comparison = {"enabled": False}
-    windows = _comparison_windows(cfg)
+    windows = comparison_windows(cfg)
     if windows is not None:
         frm, to, prev_from, prev_to = windows
         prev_scope = dict(scope)
@@ -369,19 +369,19 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
         prev_scope["date_to"] = to
         db.populate_analytics_scope(SCOPE_TABLE_PREV, prev_scope, own,
                                     direction, include_drafts)
-        current = _window_metrics(db, SCOPE_TABLE_PREV, own)
+        current = window_metrics(db, SCOPE_TABLE_PREV, own)
         prev_scope["date_from"] = prev_from
         prev_scope["date_to"] = prev_to
         db.populate_analytics_scope(SCOPE_TABLE_PREV, prev_scope, own,
                                     direction, include_drafts)
-        previous = _window_metrics(db, SCOPE_TABLE_PREV, own)
+        previous = window_metrics(db, SCOPE_TABLE_PREV, own)
         comparison = {
             "enabled": True,
             "current": current,
             "previous": previous,
-            "changes": _changes(current, previous),
-            "current_period": _window_dates(frm, to),
-            "previous_period": _window_dates(prev_from, prev_to),
+            "changes": changes(current, previous),
+            "current_period": window_dates(frm, to),
+            "previous_period": window_dates(prev_from, prev_to),
         }
 
     notes = []
