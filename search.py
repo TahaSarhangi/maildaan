@@ -143,10 +143,15 @@ def escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def like_fragment(norm: str) -> dict:
-    """Normalized partial (substring) match fragment for messages.search_all."""
+def like_fragment(norm: str, alias="m") -> dict:
+    """Normalized partial (substring) match fragment for messages.search_all.
+
+    ``alias`` is the table alias the fragment addresses, so a second,
+    independently scoped copy of the search (the conversation drill-downs)
+    can reuse the exact same predicate.
+    """
     return {
-        "sql": "m.search_all LIKE ? ESCAPE '\\'",
+        "sql": f"{alias}.search_all LIKE ? ESCAPE '\\'",
         "params": ["%" + escape_like(norm) + "%"],
     }
 
@@ -159,9 +164,9 @@ def fts_expression(norm: str):
     return " ".join(tok + "*" for tok in terms)
 
 
-def fts_fragment(expr: str) -> dict:
+def fts_fragment(expr: str, alias="m") -> dict:
     return {
-        "sql": "m.id IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)",
+        "sql": f"{alias}.id IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)",
         "params": [expr],
     }
 
@@ -180,10 +185,9 @@ class SearchBackend:
         self._vocab = None
 
     def count_like(self, norm: str) -> int:
-        frag = like_fragment(norm)
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE " + frag["sql"].replace(
-                "m.search_all", "search_all"), frag["params"]).fetchone()
+            "SELECT COUNT(*) FROM messages WHERE search_all LIKE ? ESCAPE '\\'",
+            ["%" + escape_like(norm) + "%"]).fetchone()
         return row[0] if row else 0
 
     def count_fts(self, expr: str):
@@ -241,12 +245,14 @@ class SearchBackend:
         return best
 
 
-def plan(backend: SearchBackend, raw_query: str, suggest: bool = True) -> dict:
+def plan(backend: SearchBackend, raw_query: str, suggest: bool = True,
+         alias="m") -> dict:
     """Resolve a user query into a WHERE fragment and an optional suggestion.
 
     Returns {"fragment": dict|None, "suggestion": dict|None}. The caller
     merges the fragment into the message query. ``suggest=False`` runs the
-    direct layers only (used e.g. for Excel export scope).
+    direct layers only (used e.g. for Excel export scope). ``alias`` names
+    the table alias the fragment addresses.
     """
     norm = normalize_text(raw_query)
     if not norm:
@@ -256,11 +262,11 @@ def plan(backend: SearchBackend, raw_query: str, suggest: bool = True) -> dict:
     if backend.fts_ok:
         expr = fts_expression(norm)
         if expr and backend.count_fts(expr) > 0:
-            return {"fragment": fts_fragment(expr), "suggestion": None}
+            return {"fragment": fts_fragment(expr, alias), "suggestion": None}
 
     # Layer 2: normalized partial (substring) matches.
     if backend.count_like(norm) > 0:
-        return {"fragment": like_fragment(norm), "suggestion": None}
+        return {"fragment": like_fragment(norm, alias), "suggestion": None}
 
     if not suggest:
         return {"fragment": FALSE_FRAGMENT, "suggestion": None}

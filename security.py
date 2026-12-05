@@ -1,8 +1,9 @@
 """MailDaan — Email Security Inspector for one archived message.
 
 Read-only, completely offline inspection of ONE locally stored message:
-the complete raw and decoded header set, the SPF/DKIM/DMARC results the
-receiving server recorded, the Received transport path, a comparison of
+the complete raw and decoded header set, the SPF/DKIM/DMARC results
+recorded inside the message headers (claims by whoever wrote them), the
+Received transport path, a comparison of
 From/Sender/Reply-To/Return-Path, every link the HTML body carries
 together with its visible text, attachment filename observations and the
 observed attachment hashes, and a SHA-256 comparison of the stored EML
@@ -91,7 +92,8 @@ CATEGORIES = (
     "observed_fact",   # what the message factually contains
     "informational",   # context, not a risk signal on its own
     "attention",       # worth a closer look before trusting
-    "auth_record",     # an SPF/DKIM/DMARC result a server recorded
+    "auth_record",     # an SPF/DKIM/DMARC result recorded in the headers
+                       # (a claim by whoever wrote them, not verified here)
     "hash_verified",   # a local hash comparison MailDaan performed
     "unavailable",     # evidence is missing or inconclusive
 )
@@ -506,7 +508,7 @@ def parse_auth_results(value):
 
 def parse_received_spf(value):
     """One ``Received-SPF`` header: the verdict word plus the properties
-    the receiving server recorded."""
+    recorded beside it in the same header."""
     rest = (value or "").strip()
     if not rest:
         return None
@@ -1038,12 +1040,13 @@ def inspect_message(msg, root, cancel=None, progress=None):
         for entry in auth_results:
             obs.add("authentication", "auth_record",
                     "Recorded authentication result",
-                    "%s=%s (recorded by the receiving server)"
+                    "%s=%s (recorded as a claim in the message headers)"
                     % (entry["method"] or "?", entry["result"] or "?"))
         for spf in spf_results:
             obs.add("authentication", "auth_record",
                     "Recorded Received-SPF result",
-                    "spf=%s (recorded by the receiving server)" % spf["result"])
+                    "spf=%s (recorded as a claim in the message headers)"
+                    % spf["result"])
         if dkim_signatures:
             obs.add("authentication", "auth_record",
                     "DKIM signature present",

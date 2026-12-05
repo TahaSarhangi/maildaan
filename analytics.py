@@ -15,6 +15,7 @@ from it, so archives larger than the report retrieval limit stay complete.
 """
 
 import datetime as dt
+import os
 import time
 
 import export
@@ -24,11 +25,47 @@ import storage
 SCOPE_TABLE = "mda_scope"
 SCOPE_TABLE_PREV = "mda_scope_prev"
 
+# The five sections of the analytics workspace. 'overview' is always
+# computed: it is the shared header of the workspace (KPIs, activity
+# buckets, direction split, top correspondents and domains, the attachment
+# summary, the period comparison and the notes) and it stays cheap. The
+# other four are the expensive analyses and are computed on demand, one
+# per workspace tab, so navigating the workspace never recomputes a figure
+# that is not displayed. When 'sections' is absent every section is
+# computed: the export workbook and the verification harnesses need the
+# complete payload in one call.
+SECTION_KEYS = ("overview", "activity", "network", "conversations",
+                "attachments")
+
+# Bounded automatic retry for thread rows whose EML payload file was not
+# accessible at extraction time: the extraction re-offers such a row while
+# it has fewer than this many attempts, so a file that returns (a restored
+# backup, a finished download) is picked up without user action, and a file
+# that never returns stops being reported as pending. An explicit user
+# re-parse bypasses the bound (thread_reparse resets the counter).
+THREAD_MISSING_RETRY_LIMIT = 3
+
 DEFAULTS = {
     "range": "all", "date_from": "", "date_to": "", "folder_ids": [],
     "direction": "both", "include_drafts": False,
     "party": "", "domain": "", "keyword": "",
 }
+
+
+def normalize_sections(scope_cfg):
+    """The sections one request asks for; an absent choice means all.
+
+    Accepts a list of section keys or one comma-separated string, so both
+    the interface (JSON array) and a URL-ish debug call work. Unknown keys
+    are dropped; an empty selection falls back to the overview only.
+    """
+    raw = (scope_cfg or {}).get("sections")
+    if raw is None:
+        return set(SECTION_KEYS)
+    keys = raw.split(",") if isinstance(raw, str) else list(raw or ())
+    sections = {str(k).strip().lower() for k in keys}
+    sections &= set(SECTION_KEYS)
+    return sections or {"overview"}
 
 
 def normalize_scope_cfg(scope_cfg):
@@ -48,21 +85,14 @@ def normalize_scope_cfg(scope_cfg):
 
 
 def _parse_day(value, end_of_day):
-    """Epoch seconds of a 'YYYY-MM-DD' boundary in UTC, or None.
+    """Epoch seconds of a 'YYYY-MM-DD' boundary in the local timezone.
 
     Mirrors export.resolve_scope: an incomplete custom range keeps that
-    side open instead of silently dropping messages.
+    side open instead of silently dropping messages. Day boundaries fall on
+    local midnight through the operating-system timezone (DST included).
     """
-    if not value:
-        return None
-    try:
-        parsed = dt.datetime.strptime(str(value)[:10], "%Y-%m-%d") \
-            .replace(tzinfo=dt.timezone.utc)
-    except ValueError:
-        return None
-    if end_of_day:
-        parsed += dt.timedelta(days=1) - dt.timedelta(seconds=1)
-    return int(parsed.timestamp())
+    day = export.parse_local_day(value)
+    return export.local_day_epoch(day, end_of_day=end_of_day)
 
 
 def resolve_scope(scope_cfg):
@@ -90,18 +120,22 @@ def _resolve_granularity(granularity, kpis):
 
 
 def _comparison_windows(scope_cfg):
-    """Equal-length adjacent UTC windows of the selected range.
+    """Equal-length adjacent LOCAL-day windows of the selected range.
 
     Returns (current_from, current_to, previous_from, previous_to) or None
     when no meaningful previous period exists: 'all' has no lower bound,
-    and a custom range needs both dates to bound the previous window.
+    and a custom range needs both dates to bound the previous window. The
+    windows are aligned on local midnights, so a 'last 30 days' figure
+    covers the same local days the activity buckets draw and the previous
+    window compares like for like — including across a DST transition,
+    where a fixed-UTC window would shift by an hour.
     """
-    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    now = int(time.time())
     rng = (scope_cfg or {}).get("range") or "all"
     if rng == "30d":
-        frm = now - 30 * 86400
+        frm = export.local_days_ago_epoch(30)
     elif rng == "year":
-        frm = now - 365 * 86400
+        frm = export.local_days_ago_epoch(365)
     elif rng == "custom":
         frm = _parse_day((scope_cfg or {}).get("date_from"), False)
         to = _parse_day((scope_cfg or {}).get("date_to"), True)
@@ -171,24 +205,86 @@ def _enrich_domains(rows):
     return rows
 
 
+def _enrich_network_nodes(network):
+    """Classify the domain nodes of the communication network.
+
+    Same rule as :func:`_enrich_domains`: the node only repeats the
+    account's own organization-directory classification, never an
+    inference of the domain's real-world owner — a domain is a
+    classification hint, not a verified organization.
+    """
+    for node in (network or {}).get("nodes", []):
+        registered = bool(node.pop("registered_org", False))
+        public = (node.get("label") or "") in export.PUBLIC_PROVIDERS
+        node["is_public_provider"] = public
+        node["is_organization"] = registered and not public
+    return network
+
+
 def _window_dates(frm, to):
-    """YYYY-MM-DD boundaries of one comparison window (for labels)."""
-    return (dt.datetime.fromtimestamp(frm, dt.timezone.utc)
-            .strftime("%Y-%m-%d"),
-            dt.datetime.fromtimestamp(to, dt.timezone.utc)
-            .strftime("%Y-%m-%d"))
+    """YYYY-MM-DD boundaries of one comparison window, in local time."""
+    fmt = "%Y-%m-%d"
+    return (time.strftime(fmt, time.localtime(frm)),
+            time.strftime(fmt, time.localtime(to)))
 
 
-def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10):
+def resolve_attachment_volume(archive_root, physical):
+    """Available local payload volume of the recorded physical files.
+
+    ``physical`` is the distinct recorded payload path list of the scoped
+    attachments (one row per path, deduplicated by the storage layer). Each
+    path is resolved against ``archive_root`` without opening or hashing a
+    file: a path that exists contributes its largest recorded size once (a
+    shared physical file is never counted twice), a path that does not
+    exist counts as missing. Returns None when no archive root is known.
+    """
+    if not archive_root:
+        return None
+    available_files, available_bytes = 0, 0
+    missing_files = 0
+    for row in physical or []:
+        rel = row.get("relpath") or ""
+        if not rel:
+            continue
+        path = os.path.join(archive_root, rel)
+        if os.path.isfile(path):
+            available_files += 1
+            size = row.get("size") or 0
+            if size > 0:
+                available_bytes += int(size)
+        else:
+            missing_files += 1
+    return {
+        "available_files": available_files,
+        "available_bytes": available_bytes,
+        "missing_files": missing_files,
+    }
+
+
+def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
+            archive_root=None):
     """Full analytics payload of one shared scope for the active account.
 
     `db` is an open ArchiveDB; `account` the active account registry entry
-    (own addresses and aliases come from it). Returns a dict with the
-    KPIs, activity buckets, direction distribution, top correspondents,
-    top domains and the period comparison, plus notes the workspace must
-    show (incomplete metadata, undated messages).
+    (own addresses and aliases come from it); `archive_root` the account's
+    archive root, used only to report which recorded attachment payload
+    files are locally available (existence checks, never content reads).
+    Returns a dict with the KPIs, activity buckets, direction distribution,
+    top correspondents, top domains and the period comparison, plus notes
+    the workspace must show (incomplete metadata, undated messages).
+
+    The optional sections of `scope_cfg` select the expensive analyses
+    (see SECTION_KEYS): the overview block is always present, and each
+    requested section adds its own block — 'activity' the 7x24 heatmap,
+    'network' the communication graph, 'conversations' the conversation
+    and verified response-time figures, 'attachments' the detailed
+    attachment analytics. `network_limit` and `attachment_limit` bound the
+    displayed rankings of those sections (the underlying totals are always
+    counted in full).
     """
     started = time.perf_counter()
+    options = scope_cfg or {}
+    sections = normalize_sections(options)
     cfg = normalize_scope_cfg(scope_cfg)
     own = export.own_addresses(account)
     direction = cfg["direction"]
@@ -206,6 +302,50 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10):
     domains = _enrich_domains(
         db.analytics_domains(SCOPE_TABLE, own, int(limit)))
     attachments = db.analytics_attachments(SCOPE_TABLE)
+
+    # Conversation and response-time figures. The extraction coverage is
+    # always reported (one aggregate, and it is what tells the workspace
+    # why the conversation tab withholds its numbers while the extractor
+    # is still running); the figures themselves belong to the
+    # 'conversations' section and are computed on demand only.
+    coverage = db.analytics_threads_coverage(SCOPE_TABLE,
+                                             THREAD_MISSING_RETRY_LIMIT)
+    threads = {
+        "available": coverage["pending"] == 0,
+        "pending": coverage["pending"],
+        "coverage": coverage,
+    }
+    if threads["available"] and "conversations" in sections:
+        threads.update({
+            "conversations": db.analytics_conversations(SCOPE_TABLE,
+                                                         int(limit)),
+            "replies": db.analytics_replies(SCOPE_TABLE, own, int(limit)),
+            "top": db.analytics_top_conversations(SCOPE_TABLE, int(limit)),
+            "extremes": db.analytics_conversation_extremes(SCOPE_TABLE,
+                                                            int(limit)),
+            "subjects": db.analytics_thread_subjects(SCOPE_TABLE,
+                                                      int(limit)),
+        })
+
+    # On-demand sections. Each block is absent when its section was not
+    # requested, so the payload stays bounded and the interface can tell
+    # 'not loaded' apart from 'loaded and empty'.
+    heatmap = None
+    if "activity" in sections:
+        heatmap = db.analytics_heatmap(SCOPE_TABLE, scope.get("date_from"),
+                                       scope.get("date_to"))
+    network = None
+    if "network" in sections:
+        network = db.analytics_network(
+            SCOPE_TABLE, own,
+            int(options.get("network_limit") or 25))
+        _enrich_network_nodes(network)
+    attachments_detail = None
+    if "attachments" in sections:
+        attachments_detail = db.analytics_attachments_detailed(
+            SCOPE_TABLE, int(options.get("attachment_limit") or limit), own)
+        attachments_detail["physical_volume"] = resolve_attachment_volume(
+            archive_root, attachments_detail.get("physical"))
 
     total = kpis["total"]
     direction_rows = [
@@ -252,7 +392,7 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10):
     if total == 0:
         notes.append("empty")
 
-    return {
+    payload = {
         "scope": cfg,
         "scope_window": {"date_from": scope.get("date_from"),
                          "date_to": scope.get("date_to")},
@@ -265,7 +405,16 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10):
         "correspondents": correspondents,
         "domains": domains,
         "attachments": attachments,
+        "threads": threads,
         "comparison": comparison,
         "notes": notes,
+        "sections": sorted(sections),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
     }
+    if heatmap is not None:
+        payload["heatmap"] = heatmap
+    if network is not None:
+        payload["network"] = network
+    if attachments_detail is not None:
+        payload["attachments_detail"] = attachments_detail
+    return payload

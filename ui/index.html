@@ -360,9 +360,51 @@
               </div>
 
               <div id="anStatus" class="an-status"></div>
+
+              <!-- Conversation metadata extraction: a one-time, resumable
+                   background read of the archived EML headers. The banner
+                   only appears while the analytics workspace needs it. -->
+              <div id="anThreadsPanel" class="card an-threads-panel hidden">
+                <div class="an-threads-text">
+                  <h2 class="card-title" data-i18n="analytics.threadsTitle">Conversations</h2>
+                  <p class="an-threads-note" data-i18n="analytics.threadsPendingNote">Conversation and response-time figures need the thread metadata of every message in this archive, read once from the stored EML headers. The read is resumable: closing or cancelling it picks up where it stopped.</p>
+                  <div id="anThreadsProgress" class="an-threads-progress hidden">
+                    <div class="progress-track"><div id="anThreadsFill" class="progress-fill" style="width:0%"></div></div>
+                    <div id="anThreadsCount" class="progress-count"></div>
+                  </div>
+                </div>
+                <div class="an-threads-actions">
+                  <button class="btn btn-primary small" id="anThreadsRun">
+                    <svg class="ic"><use href="#i-mail"/></svg>
+                    <span data-i18n="analytics.threadsRun">Read thread metadata</span>
+                  </button>
+                  <button class="btn btn-danger small hidden" id="anThreadsCancel">
+                    <svg class="ic"><use href="#i-x"/></svg>
+                    <span data-i18n="analytics.threadsCancel">Cancel</span>
+                  </button>
+                </div>
+              </div>
+
               <div id="anBody" class="an-body">
                 <div id="anEmpty" class="an-empty hidden"></div>
                 <div id="anContent" class="an-content">
+                  <!-- Section tabs: one shared scope, five workspaces. The
+                       expensive analyses (heatmap, network, conversations,
+                       attachments) load on demand when their tab is first
+                       opened, and again whenever the shared scope changes. -->
+                  <nav id="anTabs" class="an-tabs" role="tablist">
+                    <button type="button" class="an-tab active" data-an-tab="overview" role="tab"
+                            data-i18n="analytics.tabOverview">Overview</button>
+                    <button type="button" class="an-tab" data-an-tab="activity" role="tab"
+                            data-i18n="analytics.tabActivity">Activity &amp; Time</button>
+                    <button type="button" class="an-tab" data-an-tab="network" role="tab"
+                            data-i18n="analytics.tabNetwork">Communication network</button>
+                    <button type="button" class="an-tab" data-an-tab="conversations" role="tab"
+                            data-i18n="analytics.tabConversations">Conversations &amp; response</button>
+                    <button type="button" class="an-tab" data-an-tab="attachments" role="tab"
+                            data-i18n="analytics.tabAttachments">Attachments</button>
+                  </nav>
+                  <section id="anPaneOverview" class="an-pane">
                   <div id="anKpis" class="an-kpis"></div>
                   <div id="anComparison" class="card an-comparison hidden"></div>
                   <div class="an-charts">
@@ -416,6 +458,168 @@
                     </div>
                     <div id="chartDomains" class="an-chart"></div>
                   </div>
+                  </div>
+                  </section>
+
+                  <!-- Activity &amp; Time: the 7x24 local-weekday x local-hour
+                       matrix, its in/out patterns and the averages with their
+                       denominators. -->
+                  <section id="anPaneActivity" class="an-pane hidden">
+                    <div class="card an-chart-card an-chart-wide">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" data-i18n="analytics.heatmapTitle">Activity heatmap</h2>
+                        <span class="an-chart-tools">
+                          <button class="btn btn-ghost small an-save-img" data-chart="heatmap"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </span>
+                      </div>
+                      <div id="anHeatmapSub" class="an-chart-sub"></div>
+                      <div id="chartHeatmap" class="an-chart an-chart-heatmap"></div>
+                    </div>
+                    <div class="an-charts">
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.weekdayPatternTitle">Weekday pattern</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="weekdayPattern"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartWeekdayPattern" class="an-chart"></div>
+                      </div>
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.hourPatternTitle">Hour of day</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="hourPattern"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartHourPattern" class="an-chart"></div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <!-- Communication network: the account at the center, edges
+                       only to observed correspondents and domains — never
+                       between two external participants. -->
+                  <section id="anPaneNetwork" class="an-pane hidden">
+                    <div class="card an-chart-card an-chart-wide">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" data-i18n="analytics.networkTitle">Communication network</h2>
+                        <span class="an-chart-tools">
+                          <select id="anNetworkLimit" class="select an-granularity"
+                                  data-i18n-title="analytics.networkLimit" title="Display limit">
+                            <option value="10">10</option>
+                            <option value="25" selected>25</option>
+                            <option value="50">50</option>
+                            <option value="100">100</option>
+                          </select>
+                          <button class="btn btn-ghost small an-save-img" data-chart="network"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </span>
+                      </div>
+                      <div id="anNetworkSub" class="an-chart-sub"></div>
+                      <div id="chartNetwork" class="an-chart an-chart-tall"></div>
+                    </div>
+                  </section>
+
+                  <!-- Conversations &amp; response: reconstructed threads and the
+                       verified response-time analytics. -->
+                  <section id="anPaneConversations" class="an-pane hidden">
+                  <div class="an-charts">
+                  <div class="card an-chart-card an-chart-wide" id="anConversationsCard">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.conversationsTitle">Largest conversations</h2>
+                      <button class="btn btn-ghost small an-save-img" data-chart="conversations"
+                              data-i18n-title="analytics.saveImage" title="Save as PNG">
+                        <svg class="ic"><use href="#i-download"/></svg>
+                      </button>
+                    </div>
+                    <div id="anConversationsSub" class="an-chart-sub"></div>
+                    <div id="chartConversations" class="an-chart"></div>
+                  </div>
+                  <div class="card an-chart-card" id="anResponsesCard">
+                    <div class="an-chart-head">
+                      <h2 class="an-chart-title" data-i18n="analytics.responseTimesTitle">Response times</h2>
+                      <button class="btn btn-ghost small an-save-img" data-chart="responses"
+                              data-i18n-title="analytics.saveImage" title="Save as PNG">
+                        <svg class="ic"><use href="#i-download"/></svg>
+                      </button>
+                    </div>
+                    <div id="chartResponses" class="an-chart"></div>
+                  </div>
+                  </div>
+                  </section>
+
+                  <!-- Attachments: metadata-only analytics of the recorded
+                       attachment rows — no file content is hashed or parsed
+                       for these figures. -->
+                  <section id="anPaneAttachments" class="an-pane hidden">
+                    <div id="anAttKpis" class="an-kpis"></div>
+                    <div class="an-charts">
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.attTypesTitle">Attachment types</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="attTypes"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartAttTypes" class="an-chart"></div>
+                      </div>
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.attExtTitle">File extensions</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="attExtensions"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartAttExtensions" class="an-chart"></div>
+                      </div>
+                      <div class="card an-chart-card an-chart-wide">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.attTrendTitle">Attachment volume trend</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="attTrend"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartAttTrend" class="an-chart"></div>
+                      </div>
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.attByCorrTitle">Attachments by correspondent</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="attByCorrespondent"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartAttByCorrespondent" class="an-chart"></div>
+                      </div>
+                      <div class="card an-chart-card">
+                        <div class="an-chart-head">
+                          <h2 class="an-chart-title" data-i18n="analytics.attByDomainTitle">Attachments by domain</h2>
+                          <button class="btn btn-ghost small an-save-img" data-chart="attByDomain"
+                                  data-i18n-title="analytics.saveImage" title="Save as PNG">
+                            <svg class="ic"><use href="#i-download"/></svg>
+                          </button>
+                        </div>
+                        <div id="chartAttByDomain" class="an-chart"></div>
+                      </div>
+                    </div>
+                    <div class="card an-chart-card an-chart-wide">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" data-i18n="analytics.attLargestTitle">Largest attachments</h2>
+                      </div>
+                      <div id="anAttLargest" class="an-table-wrap"></div>
+                    </div>
+                  </section>
                 </div>
               </div>
             </div>

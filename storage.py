@@ -27,6 +27,24 @@ CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
     content_hash TEXT UNIQUE NOT NULL,
     message_id TEXT,
+    -- Thread linkage metadata (conversation analytics): normalized forms of
+    -- the recorded Message-ID / In-Reply-To / References headers. NULL until
+    -- the row has been processed (by the resumable extractor of threads.py
+    -- or at insert/upgrade time for newly synchronized messages); '' once
+    -- processed without usable linkage; otherwise the normalized id.
+    msgid_norm TEXT,
+    in_reply_to TEXT,
+    ref_tail TEXT,
+    thread_root TEXT,
+    -- Thread extraction lifecycle (conversation analytics): NULL while the
+    -- message is still pending (never read); 'ok' once the EML headers were
+    -- read — with or without usable linkage, which thread_root alone cannot
+    -- express; 'missing' when the payload file was not accessible at read
+    -- time (bounded retry when the file returns); 'parse_error' when the
+    -- file was readable but carried no usable header block. thread_attempts
+    -- bounds the retries of one row.
+    thread_status TEXT,
+    thread_attempts INTEGER NOT NULL DEFAULT 0,
     date_utc TEXT,
     date_ts INTEGER,
     sender_name TEXT,
@@ -116,6 +134,18 @@ CREATE TABLE IF NOT EXISTS sync_failures (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(date_ts);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_email);
+-- Thread linkage (conversation analytics): the message-id index is NOT
+-- partial. A partial index (WHERE msgid_norm <> '') cannot be used for the
+-- correlated anti-join of the thread coverage (which root ids are
+-- archived) nor for the reply pairing, because SQLite then cannot prove
+-- the correlated outer value satisfies the partial predicate and falls
+-- back to one full table scan per scoped message — O(N²) on large
+-- archives. A full index costs one entry per row and keeps the
+-- archive-wide linkage checks index-driven.
+CREATE INDEX IF NOT EXISTS idx_messages_msgid_link ON messages(msgid_norm);
+CREATE INDEX IF NOT EXISTS idx_messages_thread_link ON messages(thread_root) WHERE thread_root <> '';
+CREATE INDEX IF NOT EXISTS idx_messages_in_reply_to ON messages(in_reply_to) WHERE in_reply_to <> '';
+CREATE INDEX IF NOT EXISTS idx_messages_ref_tail ON messages(ref_tail) WHERE ref_tail <> '';
 CREATE INDEX IF NOT EXISTS idx_recipients_email ON recipients(email);
 CREATE INDEX IF NOT EXISTS idx_recipients_msg ON recipients(message_id);
 CREATE INDEX IF NOT EXISTS idx_msg_folders_folder ON message_folders(folder_id);
@@ -247,6 +277,60 @@ def tag_color(value: str) -> str:
     return value if value in TAG_COLORS else "gray"
 
 
+def local_time(ts):
+    """The operating-system local time of one epoch second.
+
+    This is the *single seam* through which every analytics figure converts
+    UTC storage timestamps to local wall-clock time. SQLite user functions
+    (an_dow / an_hour / an_day, registered by ArchiveDB) call it too, so the
+    bucket keys of the SQL aggregates and the day boundaries of the scope
+    always use one identical definition of local time — the one the
+    operating system owns, DST included. Tests substitute a DST-observing
+    zone here to verify the repeated and skipped local hours on Windows,
+    where the process timezone cannot itself be switched.
+    """
+    return time.localtime(int(ts))
+
+
+def _sql_local_dow(ts):
+    """SQLite day-of-week (matches %w): 0 = Sunday … 6 = Saturday.
+
+    NULL in, NULL out: aggregates skip undated rows, so the function must
+    never raise on one.
+    """
+    if ts is None:
+        return None
+    return (local_time(ts).tm_wday + 1) % 7
+
+
+def _sql_local_hour(ts):
+    """SQLite hour of the local day: 0 … 23."""
+    if ts is None:
+        return None
+    return local_time(ts).tm_hour
+
+
+def _sql_local_day(ts):
+    """Local day as 'YYYY-MM-DD' (matches strftime('%Y-%m-%d', 'localtime'))."""
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%d", local_time(ts))
+
+
+def _sql_local_stamp(ts):
+    """Local timestamp 'YYYY-MM-DD HH:MM:SS' (the seam of local_time)."""
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M:%S", local_time(ts))
+
+
+def _sql_ext(value):
+    """Lower-case extension of one filename, '' when it carries none."""
+    name = os.path.basename(str(value or "").replace("\\", "/"))
+    ext = os.path.splitext(name)[1]
+    return ext.lstrip(".").lower() if ext else ""
+
+
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -315,9 +399,36 @@ class ArchiveDB:
                 pass  # already in WAL mode, or another connection owns it
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
+            # Local-time conversion for the analytics aggregates: the seam
+            # of storage.local_time, exposed to SQL so bucket keys, peek
+            # hours and drill-down predicates share one OS-owned (DST-aware)
+            # definition of local time with the Python scope windows.
+            self.conn.create_function("an_dow", 1, _sql_local_dow)
+            self.conn.create_function("an_hour", 1, _sql_local_hour)
+            self.conn.create_function("an_day", 1, _sql_local_day)
+            self.conn.create_function("an_local", 1, _sql_local_stamp)
+            self.conn.create_function("an_ext", 1, _sql_ext)
             with self._lock:
                 self.conn.executescript(SCHEMA)
                 self.conn.commit()
+                # In-place upgrade of archives built before this fix: the
+                # partial message-id linkage index degrades the correlated
+                # anti-join of the thread coverage (and the reply pairing)
+                # to one full table scan per scoped message, because SQLite
+                # cannot use a partial index when the lookup value comes
+                # from a correlated outer row. Detected by the partial
+                # predicate in the recorded index SQL; once upgraded the
+                # check finds nothing to do.
+                partial = self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                    "AND name = 'idx_messages_msgid_link' "
+                    "AND sql LIKE '%WHERE%'").fetchone()
+                if partial:
+                    self.conn.execute("DROP INDEX idx_messages_msgid_link")
+                    self.conn.execute(
+                        "CREATE INDEX idx_messages_msgid_link "
+                        "ON messages(msgid_norm)")
+                    self.conn.commit()
             self._fts_ok = self._setup_search_index()
 
     def _setup_search_index(self) -> bool:
@@ -337,6 +448,20 @@ class ArchiveDB:
                 if "complete" not in cols:
                     self.conn.execute(
                         "ALTER TABLE messages ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
+                # Additive thread-linkage columns (conversation analytics):
+                # NULL until processed, '' when processed without linkage.
+                # Existing archives are upgraded in place; the values for
+                # messages already stored are filled later by the resumable
+                # extractor of threads.py (never by a full rewrite here).
+                for column in ("msgid_norm", "in_reply_to", "ref_tail",
+                               "thread_root", "thread_status"):
+                    if column not in cols:
+                        self.conn.execute(
+                            f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+                if "thread_attempts" not in cols:
+                    self.conn.execute(
+                        "ALTER TABLE messages ADD COLUMN thread_attempts "
+                        "INTEGER NOT NULL DEFAULT 0")
                 fts_ok = True
                 try:
                     self.conn.executescript(FTS_SQL)
@@ -644,13 +769,24 @@ class ArchiveDB:
                 str(msg.get(k) or "") for k in
                 ("sender_name", "sender_email", "subject", "plain_body")))
             search_all = msg.get("search_all") or search.message_search_text(msg)
+            # Linkage columns are only ever written for a row that has
+            # actually been inspected (synchronization parses the headers
+            # itself); a caller that provides none leaves the row pending
+            # (NULL) for the background thread extractor instead of falsely
+            # marking it 'inspected without linkage'.
+            inspected = msg.get("msgid_norm") is not None
             cur = self.conn.execute(
                 """INSERT INTO messages
-                   (content_hash, message_id, date_utc, date_ts, sender_name, sender_email,
-                    subject, plain_body, html_body, search_norm, search_all, size,
-                    eml_relpath, created_at, complete)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (msg["content_hash"], msg["message_id"], msg["date_utc"], msg["date_ts"],
+                   (content_hash, message_id, msgid_norm, in_reply_to, ref_tail,
+                    thread_root, thread_status, date_utc, date_ts, sender_name,
+                    sender_email, subject, plain_body, html_body, search_norm,
+                    search_all, size, eml_relpath, created_at, complete)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (msg["content_hash"], msg["message_id"],
+                 msg.get("msgid_norm"), msg.get("in_reply_to"),
+                 msg.get("ref_tail"), msg.get("thread_root"),
+                 "ok" if inspected else None,
+                 msg["date_utc"], msg["date_ts"],
                  msg["sender_name"], msg["sender_email"],
                  msg["subject"], msg["plain_body"], msg["html_body"], search_norm,
                  search_all, msg["size"], msg["eml_relpath"], utc_now_iso(),
@@ -696,9 +832,16 @@ class ArchiveDB:
                 self.conn.commit()
                 return False
             self.conn.execute(
-                "UPDATE messages SET content_hash=?, eml_relpath=?, size=?, complete=1 "
-                "WHERE id=?", (msg["content_hash"], msg["eml_relpath"],
-                               msg["size"], partial_msg_id))
+                "UPDATE messages SET content_hash=?, eml_relpath=?, size=?, complete=1, "
+                "msgid_norm=?, in_reply_to=?, ref_tail=?, thread_root=?, "
+                "thread_status='ok' WHERE id=?",
+                (msg["content_hash"], msg["eml_relpath"],
+                               msg["size"],
+                               msg.get("msgid_norm"),
+                               msg.get("in_reply_to"),
+                               msg.get("ref_tail"),
+                               msg.get("thread_root"),
+                               partial_msg_id))
             self.conn.execute("DELETE FROM attachments WHERE message_id=?", (partial_msg_id,))
             for att in msg.get("attachments", []):
                 self.conn.execute(
@@ -840,30 +983,40 @@ class ArchiveDB:
             return [dict(r) for r in rows]
 
     def _build_where(self, filters: dict, search_fragment=None,
-                     own_addresses=None):
+                     own_addresses=None, alias="m"):
+        """SQL WHERE fragment (without the keyword) for the message filters.
+
+        ``alias`` is the table alias the generated clauses address; it lets a
+        predicate embed a second, independently scoped copy of the same
+        filter set — that is how the conversation drill-downs compute their
+        group sizes exactly inside the running query instead of
+        approximating them.
+        """
+        a = alias
         clauses, params = [], []
         if filters.get("folder_ids"):
             ids = [int(f) for f in filters["folder_ids"] if f]
             if ids:
                 marks = ",".join("?" * len(ids))
                 clauses.append(
-                    "m.id IN (SELECT message_id FROM message_folders "
+                    f"{a}.id IN (SELECT message_id FROM message_folders "
                     f"WHERE folder_id IN ({marks}))")
                 params.extend(ids)
         if filters.get("folder_id"):
-            clauses.append("m.id IN (SELECT message_id FROM message_folders WHERE folder_id=?)")
+            clauses.append(
+                f"{a}.id IN (SELECT message_id FROM message_folders WHERE folder_id=?)")
             params.append(int(filters["folder_id"]))
         if filters.get("date_from"):
-            clauses.append("m.date_ts >= ?")
+            clauses.append(f"{a}.date_ts >= ?")
             params.append(filters["date_from"])
         if filters.get("date_to"):
-            clauses.append("m.date_ts <= ?")
+            clauses.append(f"{a}.date_ts <= ?")
             params.append(filters["date_to"])
         if filters.get("party"):
             clauses.append(
-                "(m.sender_email LIKE ? OR m.sender_name LIKE ? OR EXISTS("
-                "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
-                "(r.email LIKE ? OR r.name LIKE ?)))")
+                f"({a}.sender_email LIKE ? OR {a}.sender_name LIKE ? OR EXISTS("
+                f"SELECT 1 FROM recipients r WHERE r.message_id={a}.id AND "
+                f"(r.email LIKE ? OR r.name LIKE ?)))")
             like = f"%{filters['party'].replace('%', '\\%')}%"
             params.extend([like, like, like, like])
         if search_fragment is not None:
@@ -872,7 +1025,7 @@ class ArchiveDB:
         elif filters.get("search"):
             norm = normalize_text(filters["search"])
             like = f"%{norm.replace('%', '\\%')}%"
-            clauses.append("m.search_norm LIKE ? ESCAPE '\\'")
+            clauses.append(f"{a}.search_norm LIKE ? ESCAPE '\\'")
             params.append(like)
         # Analytics drill-down predicates. They describe the exact message
         # set behind one analytics number and are never set by the ordinary
@@ -886,9 +1039,9 @@ class ArchiveDB:
                 raise ValueError(
                     "analytics drill-down filters require the account's "
                     "own addresses")
-            expr, expr_params = self._direction_expr(own_addresses)
-            own = [str(a).strip().lower()
-                   for a in own_addresses if a]
+            expr, expr_params = self._direction_expr(own_addresses, alias=a)
+            own = [str(a2).strip().lower()
+                   for a2 in own_addresses if a2]
             marks = ",".join("?" * len(own))
             if filters.get("direction") and filters["direction"] != "both":
                 # "both" is the analytics default: every scoped message, so
@@ -904,25 +1057,25 @@ class ArchiveDB:
             if filters.get("contact_email"):
                 email = str(filters["contact_email"]).strip().lower()
                 clauses.append(
-                    "(lower(m.sender_email) = ? OR (EXISTS ("
-                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"(lower({a}.sender_email) = ? OR (EXISTS ("
+                    f"SELECT 1 FROM recipients r WHERE r.message_id={a}.id AND "
                     f"lower(r.email) = ?) AND ({expr}) = 'outgoing'))")
                 params += [email, email] + expr_params
             if filters.get("external_participants"):
                 clauses.append(
-                    f"(instr(m.sender_email, '@') > 0 AND "
-                    f"lower(m.sender_email) NOT IN ({marks}) OR "
+                    f"(instr({a}.sender_email, '@') > 0 AND "
+                    f"lower({a}.sender_email) NOT IN ({marks}) OR "
                     f"({expr}) = 'outgoing' AND EXISTS ("
-                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"SELECT 1 FROM recipients r WHERE r.message_id={a}.id AND "
                     f"instr(r.email, '@') > 0 AND lower(r.email) NOT IN ({marks})))")
                 params += own + expr_params + own
             if filters.get("participant_domain"):
                 domain = str(filters["participant_domain"]).strip().lower()
                 clauses.append(
-                    f"({self._domain_of('m.sender_email')} = ? AND "
-                    f"lower(m.sender_email) NOT IN ({marks}) OR "
+                    f"({self._domain_of(a + '.sender_email')} = ? AND "
+                    f"lower({a}.sender_email) NOT IN ({marks}) OR "
                     f"({expr}) = 'outgoing' AND EXISTS ("
-                    "SELECT 1 FROM recipients r WHERE r.message_id=m.id AND "
+                    f"SELECT 1 FROM recipients r WHERE r.message_id={a}.id AND "
                     f"{self._domain_of('r.email')} = ? AND "
                     f"lower(r.email) NOT IN ({marks})))")
                 params += [domain] + own + expr_params + [domain] + own
@@ -931,44 +1084,248 @@ class ArchiveDB:
             # Exactly the messages the analytics KPIs count as undated: no
             # parseable stored date (date_ts is written together with the
             # text date, so its absence is the faithful marker).
-            clauses.append("m.date_ts IS NULL")
+            clauses.append(f"{a}.date_ts IS NULL")
+        if filters.get("local_dow") is not None:
+            # One row of the 7x24 activity heatmap: the local weekday
+            # (SQLite %w convention, 0 = Sunday) through the same local-time
+            # seam that drew the figure.
+            clauses.append(f"{a}.date_ts IS NOT NULL AND "
+                           f"an_dow({a}.date_ts) = ?")
+            params.append(int(filters["local_dow"]))
+        if filters.get("local_hour") is not None:
+            # One column of the 7x24 activity heatmap: the local hour.
+            clauses.append(f"{a}.date_ts IS NOT NULL AND "
+                           f"an_hour({a}.date_ts) = ?")
+            params.append(int(filters["local_hour"]))
+        if filters.get("message_ids"):
+            # An exact message set: the two sides of one representative
+            # response pair, or the message behind one attachment record.
+            ids = [int(i) for i in filters["message_ids"] if i is not None]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                clauses.append(f"{a}.id IN ({marks})")
+                params.extend(ids)
+            else:
+                clauses.append("0")
+        if filters.get("attachment_mime"):
+            # Messages carrying one attachment of an exact MIME type.
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM attachments a3 "
+                f"WHERE a3.message_id = {a}.id "
+                f"AND lower(a3.mime_type) = lower(?))")
+            params.append(str(filters["attachment_mime"]))
+        if filters.get("attachment_ext"):
+            # Messages carrying one attachment of a normalized extension.
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM attachments a3 "
+                f"WHERE a3.message_id = {a}.id "
+                f"AND an_ext(COALESCE(NULLIF(a3.filename, ''), "
+                f"a3.filename_safe)) = ?)")
+            params.append(str(filters["attachment_ext"]).lower())
         if filters.get("has_attachment"):
             clauses.append(
-                "EXISTS (SELECT 1 FROM attachments a "
-                "WHERE a.message_id = m.id)")
+                f"EXISTS (SELECT 1 FROM attachments a3 "
+                f"WHERE a3.message_id = {a}.id)")
         # Local organization filters (Package 03): starred flag, tags and
         # manual collections. A tag list that yields no valid id still
         # constrains to nothing — it must never silently broaden the search
         # (a deleted tag matches no message, by design).
         if filters.get("starred"):
             clauses.append(
-                "EXISTS (SELECT 1 FROM message_meta mm "
-                "WHERE mm.message_id = m.id AND mm.starred = 1)")
+                f"EXISTS (SELECT 1 FROM message_meta mm "
+                f"WHERE mm.message_id = {a}.id AND mm.starred = 1)")
         if filters.get("tag_ids"):
             ids = [int(t) for t in filters["tag_ids"]
                    if str(t).strip().lstrip("-").isdigit()]
             if ids:
                 marks = ",".join("?" * len(ids))
                 clauses.append(
-                    f"m.id IN (SELECT message_id FROM message_tags "
+                    f"{a}.id IN (SELECT message_id FROM message_tags "
                     f"WHERE tag_id IN ({marks}))")
                 params.extend(ids)
             else:
                 clauses.append("0")
         if filters.get("collection_id"):
             clauses.append(
-                "m.id IN (SELECT message_id FROM collection_messages "
-                "WHERE collection_id=?)")
+                f"{a}.id IN (SELECT message_id FROM collection_messages "
+                f"WHERE collection_id=?)")
             params.append(int(filters["collection_id"]))
+        # Thread drill-downs (conversation analytics). Everything here works
+        # on the normalized linkage columns; each predicate re-applies the
+        # *same* filter set to a second alias so the drilled set is exactly
+        # the message set behind the analytics figure, never an
+        # approximation over the whole archive.
+        if filters.get("thread_root"):
+            # One linked conversation as the extractor reconstructed it.
+            clauses.append(f"{a}.thread_root = ?")
+            params.append(str(filters["thread_root"]))
+        if filters.get("in_conversation"):
+            # A message belongs to a *confirmed* conversation when at least
+            # one other message of the same scope shares its recorded thread
+            # root — with the same ambiguity rule as every conversation
+            # figure: a root or Message-ID contested by a distinct content
+            # never forms a drilled group, so the opened set is exactly the
+            # set behind the conversation metrics.
+            inner = {k: v for k, v in filters.items()
+                     if k != "in_conversation"}
+            inner_fragment, _ = self._search_fragment(
+                str(inner.get("search") or ""), suggest=False, alias="m2")
+            inner_where, inner_params = self._build_where(
+                inner, inner_fragment, own_addresses=own_addresses,
+                alias="m2")
+            cond = inner_where[len("WHERE "):] if inner_where else ""
+            group_sql = ("SELECT m2.thread_root FROM messages m2 "
+                         + (("WHERE " + cond + " AND ")
+                            if cond else "WHERE ")
+                         + self._confirmed_thread_where("m2")
+                         + " GROUP BY m2.thread_root HAVING COUNT(*) >= 2")
+            clauses.append(
+                f"({a}.thread_root <> '' AND {a}.thread_root IN ({group_sql}) "
+                f"AND {a}.thread_root NOT IN ({self.CONTESTED_MSGIDS}) "
+                f"AND {a}.msgid_norm NOT IN ({self.CONTESTED_MSGIDS}))")
+            params = params + inner_params
+        if (filters.get("is_reply") or filters.get("reply_latency")
+                or filters.get("reply_side")):
+            # A message is a *verified reply* when it is the response side
+            # of one verified header-linked pair — exactly the pairing
+            # policy of analytics_reply_pairs, re-derived in SQL so the
+            # drilled set is precisely the set behind the response figure.
+            # The origin (answered message) carries the shared scope; the
+            # reply is searched over the whole archive because a reply to
+            # a message at the end of the window legitimately arrives
+            # after it. Ambiguous references (one Message-ID claimed by
+            # distinct contents) are never resolved by a row-id guess, and
+            # only the first qualifying response per source counts.
+            if own_addresses is None:
+                raise ValueError(
+                    "response drill-down filters require the account's "
+                    "own addresses")
+            pairkey = self._thread_pair_key(a)
+            self._materialize_reply_pairs(filters, own_addresses)
+            latency = {
+                "lt1h": (0, 3600), "1to24h": (3600, 86400),
+                "1to7d": (86400, 604800), "gt7d": (604800, None),
+            }.get(str(filters.get("reply_latency") or ""))
+            parts = ["p.delta >= 0"]
+            if latency:
+                lo, hi = latency
+                parts.append(f"p.delta >= {int(lo)}")
+                if hi is not None:
+                    parts.append(f"p.delta < {int(hi)}")
+            side = str(filters.get("reply_side") or "")
+            if side in ("yours", "theirs"):
+                if side == "yours":
+                    parts.append("p.odir = 'incoming' AND p.rdir = 'outgoing'")
+                else:
+                    parts.append("p.odir = 'outgoing' AND p.rdir = 'incoming'")
+            clauses.append(
+                f"({pairkey} <> '' AND {a}.id IN ("
+                "SELECT reply_id FROM temp.mda_reply_pairs p "
+                f"WHERE p.ref = {pairkey} AND "
+                + " AND ".join(parts) + "))")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, params
 
-    def _search_fragment(self, raw_query: str, suggest: bool = True):
+    def _materialize_reply_pairs(self, filters, own_addresses):
+        """temp.mda_reply_pairs — one row per verified pair of one scope.
+
+        Mirrors the pairing policy of :meth:`analytics_replies` in SQL for
+        the drill-down path: see that method for the full definition. The
+        result is cached on the connection for one identical filter set, so
+        the count and the page of one drill-down share one materialization.
+        """
+        own = [str(a2).strip().lower()
+               for a2 in (own_addresses or []) if a2]
+        inner = {k: v for k, v in filters.items()
+                 if k not in ("is_reply", "reply_latency", "reply_side")}
+        # The materialization depends on the origin-side filters only: the
+        # reply-side refinements (latency band, side) select from the same
+        # pair table, so one set of pairs serves the count and the page.
+        signature = (tuple(sorted((str(k), repr(v))
+                                  for k, v in inner.items())), tuple(own))
+        if getattr(self, "_reply_pairs_cache", None) == signature:
+            return
+        inner_fragment, _ = self._search_fragment(
+            str(inner.get("search") or ""), suggest=False, alias="mx")
+        inner_where, inner_params = self._build_where(
+            inner, inner_fragment, own_addresses=own_addresses, alias="mx")
+        cond = inner_where[len("WHERE "):] if inner_where else ""
+        r_expr, r_params = self._direction_expr(own, alias="r")
+        o_expr, o_params = self._direction_expr(own, alias="mx")
+        own_marks = ",".join("?" * len(own)) if own else ""
+        own_in = (f"lower(r.sender_email) IN ({own_marks})" if own
+                  else "0")
+        responder = (f"({own_in} OR EXISTS ("
+                     "SELECT 1 FROM recipients rc "
+                     "WHERE rc.message_id = q.oid "
+                     "AND lower(rc.email) = lower(r.sender_email)))")
+        # The origin side: scoped, dated, carrying exactly one distinct
+        # content for its Message-ID (content-identical duplicates are one
+        # message; a genuine conflict keeps every pair unconfirmed).
+        origin = (
+            "SELECT mx.id AS oid, mx.msgid_norm AS omid, mx.date_ts AS ots, "
+            "lower(mx.sender_email) AS osender, "
+            f"({o_expr}) AS odir "
+            "FROM messages mx "
+            "WHERE mx.msgid_norm <> '' "
+            + ("AND " + cond + " " if cond else "")
+            + "AND mx.date_ts IS NOT NULL "
+            "AND (SELECT COUNT(DISTINCT o2.content_hash) FROM messages o2 "
+            "WHERE o2.msgid_norm = mx.msgid_norm) = 1")
+        branches = []
+        for ref_col in ("r.in_reply_to", "r.ref_tail"):
+            guard = ("r.in_reply_to <> ''" if ref_col == "r.in_reply_to"
+                     else "r.in_reply_to = '' AND r.ref_tail <> ''")
+            branches.append(
+                f"SELECT r.id AS rid, r.date_ts AS rts, "
+                f"lower(r.sender_email) AS rsender, "
+                f"q.omid AS ref, q.oid AS oid, q.ots AS ots, q.osender AS "
+                f"osender, q.odir AS odir, (r.date_ts - q.ots) AS delta, "
+                f"({r_expr}) AS rdir "
+                f"FROM messages r JOIN mda_reply_origin q "
+                f"ON q.omid = {ref_col} "
+                f"WHERE {guard} "
+                f"AND r.date_ts IS NOT NULL "
+                f"AND lower(r.sender_email) <> q.osender "
+                f"AND r.id <> q.oid "
+                f"AND {responder}")
+        cand = " UNION ALL ".join(branches)
+        with self._lock:
+            self.conn.execute("DROP TABLE IF EXISTS temp.mda_reply_origin")
+            self.conn.execute("DROP TABLE IF EXISTS temp.mda_reply_cand")
+            self.conn.execute("DROP TABLE IF EXISTS temp.mda_reply_pairs")
+            self.conn.execute(f"CREATE TEMP TABLE mda_reply_origin AS "
+                              f"{origin}", o_params + inner_params)
+            self.conn.execute("CREATE INDEX mda_reply_origin_omid "
+                              "ON mda_reply_origin(omid)")
+            self.conn.execute(f"CREATE TEMP TABLE mda_reply_cand AS {cand}",
+                              r_params + own + r_params + own)
+            self.conn.execute("CREATE INDEX mda_reply_cand_oid "
+                              "ON mda_reply_cand(oid, rts, rid)")
+            self.conn.execute(
+                "CREATE TEMP TABLE mda_reply_pairs AS "
+                "SELECT c.oid AS source_id, c.rid AS reply_id, c.ref AS ref, "
+                "c.delta AS delta, c.odir AS odir, c.rdir AS rdir "
+                f"FROM mda_reply_cand c "
+                "WHERE c.delta >= 0 AND c.rdir <> 'draft' AND c.odir <> 'draft' "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM mda_reply_cand c2 "
+                "WHERE c2.oid = c.oid AND c2.ref = c.ref "
+                "AND c2.delta >= 0 AND c2.rdir <> 'draft' "
+                "AND c2.odir <> 'draft' "
+                "AND (c2.rts < c.rts OR (c2.rts = c.rts AND c2.rid < c.rid)))")
+            self.conn.execute("DROP TABLE IF EXISTS temp.mda_reply_origin")
+            self.conn.execute("DROP TABLE IF EXISTS temp.mda_reply_cand")
+            self.conn.commit()
+        self._reply_pairs_cache = signature
+
+    def _search_fragment(self, raw_query: str, suggest: bool = True,
+                         alias="m"):
         """Resolve a user search query through the layered search plan."""
         if not raw_query or not raw_query.strip():
             return None, None
         backend = search.SearchBackend(self.conn, self._fts_ok)
-        result = search.plan(backend, raw_query, suggest=suggest)
+        result = search.plan(backend, raw_query, suggest=suggest, alias=alias)
         return result["fragment"], result["suggestion"]
 
     def count_messages(self, filters: dict, own_addresses=None) -> int:
@@ -1775,18 +2132,19 @@ class ArchiveDB:
         "f.display_name LIKE 'draft' OR f.display_name LIKE 'drafts' OR "
         "f.display_name LIKE '%.draft' OR f.display_name LIKE '%.drafts')")
 
-    def _direction_expr(self, own_addresses=()):
+    def _direction_expr(self, own_addresses=(), alias="m"):
         """SQL CASE classifying one message, exactly matching the approved
         direction definition of the Excel reports (export.message_direction):
         a message in a drafts folder is a draft, a message sent from one of
-        the account's own addresses is outgoing, everything else incoming."""
-        own = [str(a).strip().lower() for a in (own_addresses or []) if a]
-        draft = ("EXISTS (SELECT 1 FROM message_folders mf JOIN folders f "
-                 "ON f.id = mf.folder_id WHERE mf.message_id = m.id AND "
+        the account's own addresses is outgoing, everything else incoming.
+        """
+        own = [str(a2).strip().lower() for a2 in (own_addresses or []) if a2]
+        draft = (f"EXISTS (SELECT 1 FROM message_folders mf JOIN folders f "
+                 f"ON f.id = mf.folder_id WHERE mf.message_id = {alias}.id AND "
                  f"{self._DRAFT_FOLDER_SQL})")
         if own:
             marks = ",".join("?" * len(own))
-            outgoing = f"lower(m.sender_email) IN ({marks})"
+            outgoing = f"lower({alias}.sender_email) IN ({marks})"
             params = list(own)
         else:
             # Without own addresses nothing can be outgoing; the classifier
@@ -1860,8 +2218,11 @@ class ArchiveDB:
         the report summary ignores them for first/last while keeping them
         in the totals. `incomplete` counts messages archived without full
         metadata: their attachment rows may be absent even though the
-        original email had attachments.
+        original email had attachments. The first/latest dates are local
+        wall-clock dates (see analytics_activity): every figure of the
+        workspace shares one local-day interpretation of the archive.
         """
+        local = "an_local(date_ts)"
         with self._lock:
             row = self.conn.execute(
                 f'''SELECT COUNT(*) AS total,
@@ -1871,27 +2232,33 @@ class ArchiveDB:
                            COALESCE(SUM(date_ts IS NULL), 0) AS undated,
                            COALESCE(SUM(complete = 0), 0) AS incomplete,
                            MIN(CASE WHEN date_ts IS NOT NULL
-                               THEN date_text END) AS first_date,
+                               THEN {local} END) AS first_date,
                            MAX(CASE WHEN date_ts IS NOT NULL
-                               THEN date_text END) AS latest_date
+                               THEN {local} END) AS latest_date
                     FROM temp."{name}"''').fetchone()
             return dict(row)
 
     def analytics_activity(self, name, granularity="month"):
         """Date buckets of one populated scope, with undated reported once.
 
-        Buckets are prefixes of the stored UTC date ('YYYY' for years,
-        'YYYY-MM' for months, 'YYYY-MM-DD' for days), the same strings the
-        report activity groups by, so Jalali labels can be derived from
-        them identically. Drafts count towards each bucket's total but
-        towards neither incoming nor outgoing, as in the reports; the
-        separate drafts column lets the caller keep a stacked view and the
-        workbook reconciled with the bucket totals.
+        Buckets are prefixes of the LOCAL wall-clock date ('YYYY' for
+        years, 'YYYY-MM' for months, 'YYYY-MM-DD' for days): the local day
+        comes from the storage.local_time seam (operating-system timezone,
+        DST included), so a bucket boundary always falls on local midnight
+        — the same boundary the scope's day range and the drill-down of one
+        bucket use. The bucket keys stay Gregorian 'YYYY...' strings, so
+        Jalali labels derive from them identically. Drafts count towards
+        each bucket's total but towards neither incoming nor outgoing, as
+        in the reports; the separate drafts column lets the caller keep a
+        stacked view and the workbook reconciled with the bucket totals.
         """
-        width = {"day": 10, "month": 7, "year": 4}.get(granularity, 7)
+        day_sql = {"day": "an_day(date_ts)",
+                   "month": "substr(an_day(date_ts),1,7)",
+                   "year": "substr(an_day(date_ts),1,4)"}.get(
+            granularity, "substr(an_day(date_ts),1,7)")
         with self._lock:
             rows = self.conn.execute(
-                f'''SELECT substr(date_text, 1, ?) AS bucket,
+                f'''SELECT {day_sql} AS bucket,
                            COUNT(*) AS total,
                            COALESCE(SUM(direction = 'incoming'), 0) AS incoming,
                            COALESCE(SUM(direction = 'outgoing'), 0) AS outgoing,
@@ -1899,7 +2266,7 @@ class ArchiveDB:
                     FROM temp."{name}"
                     WHERE date_ts IS NOT NULL
                     GROUP BY bucket
-                    ORDER BY bucket''', (width,)).fetchall()
+                    ORDER BY bucket''').fetchall()
             undated = self.conn.execute(
                 f'SELECT COUNT(*) AS n FROM temp."{name}" '
                 "WHERE date_ts IS NULL").fetchone()["n"]
@@ -1922,12 +2289,15 @@ class ArchiveDB:
                  "AND instr(lower(u.addr), '@') > 0")
         # A bare compound select (SQLite rejects parenthesized UNION
         # branches); every caller wraps it once: FROM ({union}) AS u.
+        # The seen timestamps are local wall-clock values, matching the
+        # local-day interpretation of every other analytics figure.
+        _ts = "an_local(s.date_ts)"
         union = (
             "SELECT s.message_id AS mid, m.sender_email AS addr, "
-            "m.sender_name AS nm, s.date_text AS ts, 'from' AS side "
+            "m.sender_name AS nm, " + _ts + " AS ts, 'from' AS side "
             f'FROM temp."{name}" s JOIN messages m ON m.id = s.message_id '
             "UNION ALL "
-            "SELECT s.message_id, r.email, r.name, s.date_text, 'to' AS side "
+            "SELECT s.message_id, r.email, r.name, " + _ts + ", 'to' AS side "
             f'FROM temp."{name}" s JOIN recipients r '
             "ON r.message_id = s.message_id "
             "WHERE s.direction = 'outgoing'")
@@ -2022,6 +2392,1338 @@ class ArchiveDB:
                     JOIN temp."{name}" s ON s.message_id = a.message_id
                     ''').fetchone()
             return dict(row)
+
+    def analytics_heatmap(self, name, window_from=None, window_to=None):
+        """7x24 activity matrix (local weekday x hour) of one scope.
+
+        Every cell counts the scoped messages whose local day-of-week
+        (SQLite convention, 0 = Sunday) and local hour match, split into
+        incoming and outgoing; drafts and undated messages never land in a
+        cell and are reported apart. The averages carry their denominators
+        in the payload: `days_in_scope` is the number of distinct local days
+        WITH MESSAGES of the scope (the denominator of the per-hour
+        averages), while the span behind the per-weekday denominators runs
+        from the explicit window when the scope has one, else from the
+        observed span; `weekday_days` counts how often each weekday
+        occurs in that span — pure calendar arithmetic on local dates, so
+        the average per weekday is 'messages on that weekday ÷ calendar
+        days carrying that weekday', never '÷ messages observed'. The
+        local day itself comes from the local_time seam, so a DST
+        transition assigns every instant to its single true local (day,
+        hour): nothing is dropped around a skipped hour and a 25-hour
+        fall-back day is fully covered.
+        """
+        with self._lock:
+            # Cells and span count the dated, non-draft messages only, so
+            # the matrix grand total always equals the dated non-draft
+            # messages of the scope: a dated draft never lands in a cell
+            # (the timeline counts drafts towards its bucket totals, the
+            # activity matrix reports them apart instead).
+            rows = self.conn.execute(
+                f'''SELECT an_dow(m.date_ts) AS dow, an_hour(m.date_ts) AS hour,
+                           COALESCE(SUM(s.direction = 'incoming'), 0)
+                               AS incoming,
+                           COALESCE(SUM(s.direction = 'outgoing'), 0)
+                               AS outgoing,
+                           COUNT(*) AS total
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    WHERE m.date_ts IS NOT NULL
+                      AND s.direction <> 'draft'
+                    GROUP BY dow, hour''').fetchall()
+            undated = self.conn.execute(
+                f'SELECT COUNT(*) AS n FROM temp."{name}" '
+                "WHERE date_ts IS NULL").fetchone()["n"]
+            drafts = self.conn.execute(
+                f'SELECT COUNT(*) AS n FROM temp."{name}" '
+                "WHERE direction = 'draft' AND date_ts IS NOT NULL"
+            ).fetchone()["n"]
+            span = self.conn.execute(
+                f'''SELECT COUNT(DISTINCT an_day(m.date_ts)) AS days,
+                           MIN(an_day(m.date_ts)) AS first_day,
+                           MAX(an_day(m.date_ts)) AS last_day
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    WHERE m.date_ts IS NOT NULL
+                      AND s.direction <> 'draft' ''').fetchone()
+            if window_from is not None:
+                first_day = time.strftime("%Y-%m-%d", local_time(window_from))
+            else:
+                first_day = span["first_day"]
+            if window_to is not None:
+                last_day = time.strftime("%Y-%m-%d", local_time(window_to))
+            else:
+                last_day = span["last_day"]
+        cells = {(row["dow"], row["hour"]): dict(row) for row in rows}
+        grid = []
+        weekday_in = [0] * 7
+        weekday_out = [0] * 7
+        hour_in = [0] * 24
+        hour_out = [0] * 24
+        for dow in range(7):
+            for hour in range(24):
+                cell = cells.get((dow, hour))
+                if cell:
+                    grid.append({"dow": dow, "hour": hour,
+                                 "incoming": cell["incoming"],
+                                 "outgoing": cell["outgoing"],
+                                 "total": cell["total"]})
+                    weekday_in[dow] += cell["incoming"]
+                    weekday_out[dow] += cell["outgoing"]
+                    hour_in[hour] += cell["incoming"]
+                    hour_out[hour] += cell["outgoing"]
+                else:
+                    grid.append({"dow": dow, "hour": hour, "incoming": 0,
+                                 "outgoing": 0, "total": 0})
+        peak_cell = max(grid, key=lambda cell: (cell["total"],
+                                                -(cell["dow"] * 24
+                                                  + cell["hour"]))) \
+            if grid else None
+        peak = None
+        if peak_cell and peak_cell["total"] > 0:
+            peak = {"dow": peak_cell["dow"], "hour": peak_cell["hour"],
+                    "total": peak_cell["total"]}
+
+        def weekday_count(dow):
+            """Calendar days carrying one weekday inside the local span.
+
+            Python's date.weekday() is Monday-based (0 = Monday) while the
+            analytics weekday convention is SQLite's %w (0 = Sunday), so
+            the target weekday maps as (dow + 6) % 7: %w Sunday (0) is
+            Python's weekday 6, %w Monday (1) is weekday 0.
+            """
+            if not first_day or not last_day:
+                return 0
+            start = _dt.datetime.strptime(first_day, "%Y-%m-%d").date()
+            end = _dt.datetime.strptime(last_day, "%Y-%m-%d").date()
+            if end < start:
+                return 0
+            offset = (dow + 6 - start.weekday()) % 7
+            first_match = start + _dt.timedelta(days=offset)
+            if first_match > end:
+                return 0
+            return 1 + ((end - first_match).days // 7)
+
+        days_in_scope = span["days"] or 0
+        return {
+            "cells": grid,
+            "undated": undated,
+            "drafts": drafts,
+            "peak": peak,
+            "days_in_scope": days_in_scope,
+            "span_first_day": first_day,
+            "span_last_day": last_day,
+            "weekday_days": [weekday_count(d) for d in range(7)],
+            "weekday_incoming": weekday_in,
+            "weekday_outgoing": weekday_out,
+            "weekday_total": [weekday_in[d] + weekday_out[d] for d in range(7)],
+            "weekday_average": [
+                round((weekday_in[d] + weekday_out[d]) / weekday_count(d), 1)
+                if weekday_count(d) else 0 for d in range(7)],
+            "hour_incoming": hour_in,
+            "hour_outgoing": hour_out,
+            "hour_total": [hour_in[h] + hour_out[h] for h in range(24)],
+            "hour_average": [
+                round((hour_in[h] + hour_out[h]) / days_in_scope, 2)
+                if days_in_scope else 0 for h in range(24)],
+            "messages_per_day": (round(sum(r["total"] for r in rows)
+                                       / days_in_scope, 1)
+                                 if days_in_scope else 0),
+        }
+
+    def analytics_network(self, name, own_addresses, limit=25):
+        """Communication network of one scope: the account and its edges.
+
+        Edges exist only between the account and a correspondent, and
+        between the account and an email domain — never between two
+        external participants, whose direct correspondence cannot be
+        observed from this account's archive and is therefore never
+        inferred. Each edge counts unique messages: the incoming side
+        (correspondent sent), the outgoing side (the account sent and the
+        correspondent was listed), the total, and the first/latest
+        communication dates. Domain nodes aggregate the correspondents on
+        that domain; a domain is a *domain*, never presented as a verified
+        organization (the payload carries the same public-provider and
+        organization-directory classification as the domain ranking, as
+        classification only). `limit` bounds the displayed network only;
+        the totals still count every correspondent and domain of the
+        scope.
+        """
+        own = [str(a2).strip().lower() for a2 in (own_addresses or []) if a2]
+        own_marks = ",".join("?" * len(own))
+        not_own_sender = (f"lower(m.sender_email) NOT IN ({own_marks})"
+                          if own else "1")
+        not_own_recip = (f"lower(r.email) NOT IN ({own_marks})"
+                         if own else "1")
+        valid_sender = "instr(lower(m.sender_email), '@') > 0"
+        valid_recip = "instr(lower(r.email), '@') > 0"
+        union, u_valid, u_own_clause, u_own = \
+            self._analytics_participants_sql(name, own_addresses)
+        grouped = f"""SELECT {self._domain_of('u.addr')} AS domain,
+                              COUNT(DISTINCT lower(u.addr)) AS contacts,
+                              COUNT(DISTINCT u.mid) AS messages,
+                              MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen
+                       FROM ({union}) AS u
+                       WHERE {u_valid} {u_own_clause}
+                       GROUP BY {self._domain_of('u.addr')}"""
+        domain_sql = f"""SELECT x.domain, x.contacts, x.messages,
+                                x.first_seen, x.last_seen,
+                                o.id IS NOT NULL AS registered_org
+                         FROM ({grouped}) AS x
+                         LEFT JOIN organizations o ON o.domain = x.domain
+                         ORDER BY x.messages DESC, x.domain ASC"""
+        with self._lock:
+            incoming = self.conn.execute(
+                f'''SELECT lower(m.sender_email) AS addr,
+                           GROUP_CONCAT(DISTINCT m.sender_name) AS names,
+                           COUNT(DISTINCT m.id) AS messages,
+                           MIN(m.date_ts) AS first_ts, MAX(m.date_ts) AS last_ts
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    WHERE s.direction = 'incoming'
+                    AND {valid_sender} AND {not_own_sender}
+                    GROUP BY lower(m.sender_email)''', own).fetchall()
+            outgoing = self.conn.execute(
+                f'''SELECT lower(r.email) AS addr,
+                           GROUP_CONCAT(DISTINCT r.name) AS names,
+                           COUNT(DISTINCT m.id) AS messages,
+                           MIN(m.date_ts) AS first_ts, MAX(m.date_ts) AS last_ts
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    JOIN recipients r ON r.message_id = m.id
+                    WHERE s.direction = 'outgoing'
+                    AND {valid_recip} AND {not_own_recip}
+                    GROUP BY lower(r.email)''', own).fetchall()
+            domain_rows = self.conn.execute(domain_sql, u_own).fetchall()
+        # The two aggregates carry the same correspondent on either side;
+        # merge incoming and outgoing counters instead of overwriting.
+        correspondents = {}
+        for side, rows in (("incoming", incoming), ("outgoing", outgoing)):
+            for row in rows:
+                entry = correspondents.setdefault(row["addr"], {
+                    "incoming": 0, "outgoing": 0, "first_ts": None,
+                    "last_ts": None, "names": []})
+                entry[side] = row["messages"]
+                entry["names"].extend(
+                    [n for n in str(row["names"] or "").split(",") if n])
+                for key, compare in (("first_ts", min), ("last_ts", max)):
+                    value = row[key]
+                    if value is not None:
+                        entry[key] = (value if entry[key] is None
+                                      else compare(entry[key], value))
+        ranked = sorted(correspondents.items(),
+                        key=lambda item: (item[1]["incoming"]
+                                          + item[1]["outgoing"],
+                                          item[0]),
+                        reverse=True)
+        # The account's communication volume is counted over EVERY
+        # correspondent of the scope (the underlying total) while the graph
+        # node sums only its visible edges, so the display limit can never
+        # shrink a total and the drawn subnetwork stays internally
+        # consistent: node value == sum of its shown edges.
+        all_messages = sum(entry["incoming"] + entry["outgoing"]
+                           for entry in correspondents.values())
+        nodes, edges = [], []
+        account_messages = 0
+        for addr, entry in ranked[:int(limit)]:
+            total = entry["incoming"] + entry["outgoing"]
+            account_messages += total
+            nodes.append({
+                "id": addr, "type": "correspondent", "messages": total,
+                "names": entry["names"],
+                "domain": addr.split("@", 1)[-1] if "@" in addr else "",
+            })
+            edges.append({
+                "source": "__account__", "target": addr,
+                "incoming": entry["incoming"], "outgoing": entry["outgoing"],
+                "total": total,
+                "first_date": (time.strftime("%Y-%m-%d",
+                                             local_time(entry["first_ts"]))
+                               if entry["first_ts"] is not None else None),
+                "last_date": (time.strftime("%Y-%m-%d",
+                                            local_time(entry["last_ts"]))
+                              if entry["last_ts"] is not None else None),
+            })
+        domains = sorted(
+            (dict(row) for row in domain_rows),
+            key=lambda row: (row["messages"], row["domain"]),
+            reverse=True)
+        for row in domains[:int(limit)]:
+            domain = row["domain"]
+            nodes.append({
+                "id": "__domain__" + domain, "type": "domain",
+                "messages": row["messages"], "label": domain,
+                "contacts": row["contacts"],
+                # The raw organization-directory fact; analytics.compute
+                # classifies it (public provider vs directory domain) exactly
+                # like the domain ranking, so a domain is never presented as
+                # a verified organization.
+                "registered_org": bool(row["registered_org"]),
+            })
+            edges.append({
+                "source": "__account__", "target": "__domain__" + domain,
+                "incoming": 0, "outgoing": 0, "total": row["messages"],
+                "first_date": (row["first_seen"][:10]
+                               if row["first_seen"] else None),
+                "last_date": (row["last_seen"][:10]
+                              if row["last_seen"] else None),
+            })
+        nodes.insert(0, {
+            "id": "__account__", "type": "account",
+            "label": "account", "messages": account_messages,
+        })
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "totals": {
+                "correspondents": len(correspondents),
+                "domains": len(domain_rows),
+                "messages": all_messages,
+            },
+            "shown": {"correspondents": min(len(correspondents), int(limit)),
+                      "domains": min(len(domain_rows), int(limit)),
+                      "messages": account_messages},
+            "limit": int(limit),
+        }
+
+    def analytics_attachments_detailed(self, name, limit=10,
+                                       own_addresses=()):
+        """Detailed attachment analytics of one scope (metadata only).
+
+        Everything here is read from the recorded attachment metadata —
+        filename, declared size, MIME type and the recorded payload path —
+        without hashing or parsing any file content for the statistics.
+        A *logical record* is one attachment row of one scoped message;
+        *unique physical files* are the distinct recorded payload paths
+        (two records sharing a path share one file and its volume is never
+        counted twice); *known metadata volume* sums declared sizes
+        (unknown sizes stay unknown: rows with a NULL or non-positive
+        declared size are counted apart, never as zero); *intentionally
+        undownloaded* records carry no payload path (MailDaan archives
+        message bodies first and downloads attachments on demand); the
+        actual on-disk payload volume and the records whose payload file
+        is missing are resolved by the caller against the account's files.
+        Rankings are deduplicated on the physical file, so a file shared
+        by records appears once with its largest recorded size. The
+        correspondent and domain rankings attribute each record to every
+        distinct external counterparty of its message (sender of an
+        incoming message, recipients of an outgoing one), so the ranking
+        sums may exceed the logical record count while each record counts
+        once per correspondent.
+        """
+        base = (f'FROM temp."{name}" s JOIN messages m ON m.id = s.message_id '
+                "JOIN attachments a ON a.message_id = m.id")
+        union, u_valid, u_own_clause, u_own = \
+            self._analytics_participants_sql(name, own_addresses)
+        rank_base = (f"FROM ({union}) AS u "
+                     "JOIN attachments a ON a.message_id = u.mid")
+        rank_select = (
+            "COUNT(DISTINCT a.id) AS records, "
+            "COUNT(DISTINCT CASE WHEN a.relpath IS NOT NULL "
+            "AND a.relpath <> '' THEN a.relpath END) AS unique_files, "
+            "COALESCE(SUM(CASE WHEN a.size > 0 THEN a.size ELSE 0 END), 0) "
+            "AS known_bytes, "
+            "MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen")
+        with self._lock:
+            row = self.conn.execute(
+                f'''SELECT COUNT(*) AS records,
+                           COUNT(DISTINCT m.id) AS messages_with_attachments,
+                           COUNT(DISTINCT CASE WHEN a.relpath IS NOT NULL
+                                               AND a.relpath <> ''
+                                          THEN a.relpath END) AS unique_files,
+                           COALESCE(SUM(CASE WHEN a.size IS NOT NULL
+                                             AND a.size > 0
+                                        THEN a.size ELSE 0 END), 0)
+                               AS known_metadata_bytes,
+                           COALESCE(SUM(CASE WHEN (a.relpath IS NULL
+                                                   OR a.relpath = '')
+                                             OR a.size IS NULL
+                                             OR a.size <= 0
+                                        THEN 1 ELSE 0 END), 0)
+                               AS unknown_or_missing_size_records,
+                           COALESCE(SUM(CASE WHEN a.relpath IS NULL
+                                             OR a.relpath = ''
+                                        THEN 1 ELSE 0 END), 0)
+                               AS not_downloaded_records,
+                           COALESCE(SUM(CASE WHEN a.size IS NULL
+                                             OR a.size <= 0
+                                        THEN 1 ELSE 0 END), 0)
+                               AS unknown_size_records
+                    {base}''').fetchone()
+            def sql_list(order_sql, extra_where=""):
+                rows = self.conn.execute(
+                    f'''SELECT x.* FROM (
+                        SELECT a.id AS att_id, a.filename AS filename,
+                               a.filename_safe AS filename_safe, a.size AS size,
+                               a.mime_type AS mime_type, a.relpath AS relpath,
+                               m.id AS message_id, m.subject AS subject,
+                               m.sender_email AS sender_email,
+                               an_day(m.date_ts) AS local_date,
+                               substr(an_local(m.date_ts), 1, 7) AS month,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY a.relpath
+                                   ORDER BY a.size DESC) AS rn
+                        {base} {extra_where}) x
+                        WHERE x.rn = 1 OR x.relpath = ''
+                        ORDER BY {order_sql}
+                        LIMIT ?''', (int(limit),)).fetchall()
+                return [dict(r) for r in rows]
+            types = self.conn.execute(
+                f'''SELECT COALESCE(NULLIF(a.mime_type, ''),
+                                    '(unknown)') AS mime_type,
+                           COUNT(*) AS records,
+                           COUNT(DISTINCT CASE WHEN a.relpath IS NOT NULL
+                                               AND a.relpath <> ''
+                                          THEN a.relpath END) AS unique_files,
+                           COALESCE(SUM(CASE WHEN a.size > 0
+                                        THEN a.size ELSE 0 END), 0)
+                               AS known_bytes
+                    {base}
+                    GROUP BY COALESCE(NULLIF(a.mime_type, ''), '(unknown)')
+                    ORDER BY records DESC
+                    LIMIT ?''', (int(limit),)).fetchall()
+            extensions = self.conn.execute(
+                f'''SELECT an_ext(COALESCE(NULLIF(a.filename, ''),
+                                            a.filename_safe)) AS extension,
+                           COUNT(*) AS records,
+                           COUNT(DISTINCT CASE WHEN a.relpath IS NOT NULL
+                                               AND a.relpath <> ''
+                                          THEN a.relpath END) AS unique_files,
+                           COALESCE(SUM(CASE WHEN a.size > 0
+                                        THEN a.size ELSE 0 END), 0)
+                               AS known_bytes
+                    {base}
+                    GROUP BY extension
+                    ORDER BY records DESC
+                    LIMIT ?''', (int(limit),)).fetchall()
+            trend = self.conn.execute(
+                f'''SELECT substr(an_local(m.date_ts), 1, 7) AS bucket,
+                           COUNT(*) AS records,
+                           COALESCE(SUM(CASE WHEN a.size > 0
+                                        THEN a.size ELSE 0 END), 0)
+                               AS known_bytes
+                    {base} AND m.date_ts IS NOT NULL
+                    GROUP BY bucket
+                    ORDER BY bucket''').fetchall()
+            largest = sql_list("x.size DESC NULLS LAST, x.att_id ASC",
+                               "AND a.size > 0")
+            by_correspondent = self.conn.execute(
+                f'''SELECT lower(u.addr) AS addr,
+                           GROUP_CONCAT(DISTINCT u.nm) AS names,
+                           {rank_select}
+                    {rank_base}
+                    WHERE {u_valid} {u_own_clause}
+                    GROUP BY lower(u.addr)
+                    ORDER BY records DESC, addr ASC
+                    LIMIT ?''', tuple(u_own) + (int(limit),)).fetchall()
+            by_domain = self.conn.execute(
+                f'''SELECT {self._domain_of('u.addr')} AS domain,
+                           COUNT(DISTINCT lower(u.addr)) AS contacts,
+                           {rank_select}
+                    {rank_base}
+                    WHERE {u_valid} {u_own_clause}
+                    GROUP BY {self._domain_of('u.addr')}
+                    ORDER BY records DESC, domain ASC
+                    LIMIT ?''', tuple(u_own) + (int(limit),)).fetchall()
+        overview = dict(row)
+        overview["unique_physical_files"] = overview.pop("unique_files")
+        return {
+            "overview": overview,
+            "types": [dict(r) for r in types],
+            "extensions": [dict(r) for r in extensions],
+            "trend": [dict(r) for r in trend],
+            "largest": self._attachment_rows(largest),
+            "by_correspondent": [dict(r) for r in by_correspondent],
+            "by_domain": [dict(r) for r in by_domain],
+            "physical": self._attachment_physical(name),
+        }
+
+    def _attachment_rows(self, rows):
+        """Display names and types for one list of attachment records."""
+        return [{
+            "att_id": row["att_id"], "filename": row["filename"] or "",
+            "size": row["size"], "mime_type": row["mime_type"] or "",
+            "relpath": row["relpath"] or "",
+            "message_id": row["message_id"],
+            "subject": row["subject"] or "",
+            "sender_email": row["sender_email"] or "",
+            "local_date": row["local_date"],
+        } for row in rows]
+
+    def _attachment_physical(self, name):
+        """Distinct recorded payload paths of the scoped attachments.
+
+        The caller resolves each path against the account's archive and
+        reports the actually available payload volume; the recorded sizes
+        are carried along so a shared physical file is counted once even
+        when several records reference it.
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT DISTINCT a.relpath AS relpath,
+                           MAX(a.size) AS size
+                    FROM attachments a
+                    JOIN temp."{name}" s ON s.message_id = a.message_id
+                    WHERE a.relpath IS NOT NULL AND a.relpath <> ''
+                    GROUP BY a.relpath''').fetchall()
+        return [dict(r) for r in rows]
+
+    # --------------------------------------------------------- thread analytics
+    #
+    # Conversation and response-time figures over one populated analytics
+    # scope. Everything links through the normalized thread columns
+    # (msgid_norm / in_reply_to / ref_tail / thread_root), which the
+    # resumable extractor of threads.py derives from the recorded
+    # Message-ID, In-Reply-To and References headers. Conservative by
+    # construction: two messages join a conversation only when both carry a
+    # recorded reference to a common root, and a reply pairs with a message
+    # only when its recorded reference resolves to a scoped message.
+
+    # The set of normalized Message-IDs claimed by more than one distinct
+    # message content: a reference to such an id cannot be resolved to one
+    # message, so both conversation grouping and response pairing treat it
+    # as ambiguous and count it apart instead of silently picking a row.
+    # "Distinct content" is the recorded content hash: content-identical
+    # duplicates are one message seen twice, while different hashes are a
+    # genuine conflict (forged or duplicated Message-ID) that is never
+    # resolved by a lowest-row-id guess.
+    CONTESTED_MSGIDS = ("(SELECT msgid_norm FROM messages "
+                        "WHERE msgid_norm <> '' "
+                        "GROUP BY msgid_norm "
+                        "HAVING COUNT(DISTINCT content_hash) > 1)")
+
+    def _confirmed_thread_where(self, alias="m"):
+        """Confirmed-linkage WHERE fragment for one messages alias.
+
+        Same rule as _confirmed_thread_sql for callers that already hold
+        their own FROM clause (the participant unions): neither the
+        message's own Message-ID nor the claimed root may be contested by
+        a distinct content elsewhere in the archive.
+        """
+        return (f"{alias}.thread_root <> '' "
+                f"AND {alias}.thread_root NOT IN ({self.CONTESTED_MSGIDS}) "
+                f"AND {alias}.msgid_norm NOT IN ({self.CONTESTED_MSGIDS})")
+
+    def _confirmed_thread_sql(self, name, alias="m"):
+        """Scoped messages with non-ambiguous recorded thread linkage.
+
+        Conversations are grouped by the recorded thread root only where
+        neither the message's own Message-ID nor the claimed root is
+        contested by a distinct content elsewhere in the archive, so a
+        forged or duplicated Message-ID cannot merge unrelated messages
+        into one conversation.
+        """
+        return (f'FROM temp."{name}" s JOIN messages {alias} '
+                f"ON {alias}.id = s.message_id "
+                f"WHERE {self._confirmed_thread_where(alias)}")
+
+    def analytics_threads_coverage(self, name, missing_retry_limit=None):
+        """Extraction state of the scoped messages.
+
+        `pending` counts messages whose thread columns are still NULL
+        (never read): conversation figures are withheld while any scoped
+        message is pending, so a half-extracted archive never shows
+        half-true conversation counts. `linked` messages carry a thread
+        root, `unlinked` were processed but record no reference headers.
+
+        The lifecycle statuses of the extraction are reported as the four
+        observable outcomes of one message: `extracted_ok` (headers read,
+        with or without linkage), `missing_file` (payload file not
+        accessible at read time — pending while its bounded retries last,
+        then reported apart so it withholds nothing forever),
+        `parse_error` (readable file without a usable header block) and
+        `pending` (never read). `ambiguous` counts the messages whose
+        recorded Message-ID or claimed root is contested by a distinct
+        content in the archive: they stay linked but are excluded from the
+        confirmed conversation figures. `roots_missing` counts messages
+        whose claimed root is not archived anywhere, and `cycle_links`
+        the messages whose recorded references form a mutual two-cycle —
+        both are reported as linkage-quality signals, never silently
+        repaired.
+        """
+        exhausted = ""
+        if missing_retry_limit is not None:
+            exhausted = (" AND NOT (m.thread_status='missing' AND "
+                         "m.thread_attempts >= %d)" % int(missing_retry_limit))
+        contested = self.CONTESTED_MSGIDS
+        with self._lock:
+            row = self.conn.execute(
+                f'''SELECT COUNT(*) AS total,
+                           COALESCE(SUM(m.thread_root IS NULL), 0) AS pending_raw,
+                           COALESCE(SUM(m.thread_root IS NOT NULL
+                                         AND m.thread_root <> ''), 0) AS linked,
+                           COALESCE(SUM(m.thread_root = ''), 0) AS unlinked,
+                           COALESCE(SUM(m.thread_status = 'ok'), 0) AS extracted_ok,
+                           COALESCE(SUM(m.thread_status = 'missing'
+                                         AND m.thread_attempts < ?), 0)
+                               AS missing_retryable,
+                           COALESCE(SUM(m.thread_status = 'missing'
+                                         AND m.thread_attempts >= ?), 0)
+                               AS missing_exhausted,
+                           COALESCE(SUM(m.thread_status = 'parse_error'), 0)
+                               AS parse_error,
+                           COALESCE(SUM(m.thread_root <> '' AND (
+                               m.thread_root IN ({contested})
+                               OR m.msgid_norm IN ({contested}))), 0)
+                               AS ambiguous,
+                           COALESCE(SUM(m.thread_root <> '' AND NOT EXISTS (
+                               SELECT 1 FROM messages o
+                               WHERE o.msgid_norm = m.thread_root)), 0)
+                               AS roots_missing,
+                           COALESCE(SUM(EXISTS (
+                               SELECT 1 FROM messages o
+                               WHERE o.msgid_norm = m.thread_root
+                               AND o.thread_root = m.msgid_norm
+                               AND o.id <> m.id
+                               AND m.msgid_norm <> ''
+                               -- A message whose root is its own id is the
+                                -- root of its own (singleton) group: it
+                                -- answers nothing, so it forms no cycle.
+                               AND m.thread_root <> m.msgid_norm)), 0)
+                               AS cycle_links
+                    FROM temp."{name}" s JOIN messages m ON m.id = s.message_id
+                    ''',
+                (int(missing_retry_limit or 0), int(missing_retry_limit or 0))
+            ).fetchone()
+        result = dict(row)
+        result["pending"] = (result.pop("pending_raw")
+                             - result["missing_exhausted"])
+        result["missing_file"] = (result["missing_retryable"]
+                                  + result["missing_exhausted"])
+        return result
+
+    def analytics_conversations(self, name, limit=10):
+        """Conversation metrics of one populated scope.
+
+        A conversation is a group of two or more scoped messages sharing one
+        thread root (the first entry of References — or the In-Reply-To id
+        when References is absent — chosen at extraction time), where neither
+        the root nor any member's Message-ID is contested by a distinct
+        content in the archive. Groups of one are reported as singletons:
+        their linkage is recorded but no partner message is in scope.
+
+        Group durations run from the first to the last dated member, so a
+        `duration` figure exists only when both bounds are dated; the
+        participating addresses are the union of every member's sender and
+        recipients. A group counts as `outgoing_participating` when at least
+        one member was sent by the account, and as `incoming_only` when no
+        member was.
+        """
+        base = self._confirmed_thread_sql(name, "m")
+        sizes = (f"SELECT m.thread_root AS root, COUNT(*) AS n, "
+                 f"MIN(m.date_ts) AS first_ts, MAX(m.date_ts) AS last_ts "
+                 f"{base} GROUP BY m.thread_root")
+        with self._lock:
+            row = self.conn.execute(f'''SELECT
+                    (SELECT COUNT(*) {base}) AS linked,
+                    (SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2) AS conversations,
+                    COALESCE((SELECT SUM(n) FROM ({sizes}) g WHERE n >= 2), 0)
+                        AS conv_messages,
+                    COALESCE((SELECT MAX(n) FROM ({sizes}) g WHERE n >= 2), 0)
+                        AS largest,
+                    COALESCE((SELECT SUM(n) FROM ({sizes}) g WHERE n = 1), 0)
+                        AS singletons,
+                    COALESCE((SELECT AVG(n) FROM ({sizes}) g WHERE n >= 2), 0)
+                        AS avg_size,
+                    COALESCE((SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2
+                              AND g.last_ts IS NOT NULL
+                              AND g.first_ts IS NOT NULL
+                              AND g.last_ts - g.first_ts < 86400), 0)
+                        AS dur_lt1d,
+                    COALESCE((SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2
+                              AND g.last_ts IS NOT NULL
+                              AND g.first_ts IS NOT NULL
+                              AND g.last_ts - g.first_ts >= 86400
+                              AND g.last_ts - g.first_ts < 604800), 0)
+                        AS dur_1_7d,
+                    COALESCE((SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2
+                              AND g.last_ts IS NOT NULL
+                              AND g.first_ts IS NOT NULL
+                              AND g.last_ts - g.first_ts >= 604800
+                              AND g.last_ts - g.first_ts < 2592000), 0)
+                        AS dur_7_30d,
+                    COALESCE((SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2
+                              AND g.last_ts IS NOT NULL
+                              AND g.first_ts IS NOT NULL
+                              AND g.last_ts - g.first_ts >= 2592000), 0)
+                        AS dur_gt30d,
+                    (SELECT COUNT(*) FROM ({sizes}) g WHERE n >= 2
+                     AND EXISTS (SELECT 1 FROM temp."{name}" s2
+                                 JOIN messages m2 ON m2.id = s2.message_id
+                                 WHERE m2.thread_root = g.root
+                                 AND s2.direction = 'outgoing'))
+                        AS outgoing_participating,
+                    COALESCE((SELECT MIN(x.ts) FROM (
+                        SELECT MIN(g2.first_ts) AS ts FROM ({sizes}) g2
+                        WHERE g2.n >= 2 AND g2.first_ts IS NOT NULL) x), 0)
+                        AS first_ts,
+                    COALESCE((SELECT MAX(x.ts) FROM (
+                        SELECT MAX(g2.last_ts) AS ts FROM ({sizes}) g2
+                        WHERE g2.n >= 2 AND g2.last_ts IS NOT NULL) x), 0)
+                        AS last_ts
+                ''').fetchone()
+            bands = self.conn.execute(f'''SELECT
+                    CASE WHEN n = 2 THEN '2'
+                         WHEN n <= 5 THEN '3-5'
+                         WHEN n <= 10 THEN '6-10'
+                         WHEN n <= 25 THEN '11-25'
+                         ELSE '26+' END AS band,
+                    COUNT(*) AS groups
+                FROM ({sizes}) g WHERE n >= 2 GROUP BY band''').fetchall()
+            part = self.conn.execute(f'''SELECT
+                    COUNT(*) AS groups,
+                    COALESCE(AVG(p.n), 0) AS avg_participants,
+                    COALESCE(MAX(p.n), 0) AS max_participants
+                FROM (SELECT pm.root AS root, COUNT(DISTINCT pm.email) AS n
+                      FROM (SELECT m4.thread_root AS root,
+                                   lower(m4.sender_email) AS email
+                            {self._confirmed_thread_sql(name, "m4")}
+                            UNION
+                            SELECT m5.thread_root AS root,
+                                   lower(r.email) AS email
+                            FROM temp."{name}" s5 JOIN messages m5
+                                 ON m5.id = s5.message_id
+                            JOIN recipients r ON r.message_id = m5.id
+                            WHERE {self._confirmed_thread_where("m5")}) pm
+                      WHERE pm.root IN (SELECT g3.root FROM ({sizes}) g3
+                                        WHERE g3.n >= 2)
+                      GROUP BY pm.root) p''').fetchone()
+        result = dict(row)
+        with self._lock:
+            for key, ts_key in (("first_date", "first_ts"),
+                                ("last_date", "last_ts")):
+                ts = result.pop(ts_key)
+                result[key] = (None if not ts else
+                               self.conn.execute(
+                                   "SELECT an_day(?)",
+                                   (ts,)).fetchone()[0])
+        distribution = {row["band"]: row["groups"] for row in bands}
+        result["size_distribution"] = [
+            {"band": band, "conversations": distribution.get(band, 0)}
+            for band in ("2", "3-5", "6-10", "11-25", "26+")]
+        result["duration_distribution"] = [
+            {"band": band, "conversations": result.pop(key)}
+            for band, key in (("1d", "dur_lt1d"), ("1-7d", "dur_1_7d"),
+                              ("7-30d", "dur_7_30d"), ("30d+", "dur_gt30d"))]
+        result["avg_participants"] = round(part["avg_participants"], 1) \
+            if part else 0
+        result["max_participants"] = part["max_participants"] if part else 0
+        result["incoming_only"] = (result["conversations"]
+                                   - result["outgoing_participating"])
+        result["avg_size"] = round(result["avg_size"], 1) \
+            if result["avg_size"] else 0
+        return result
+
+    def analytics_conversation_extremes(self, name, limit=10):
+        """Largest groups by member count and by duration, with subjects.
+
+        Two rankings: the conversations with the most members and the ones
+        spanning the longest time between first and last member. Both carry
+        the subject of the group's earliest member (lowest row id on ties),
+        member count, first/last local dates and the distinct participating
+        addresses, so each ranking can open a drill-down of exactly that
+        conversation.
+        """
+        base = self._confirmed_thread_sql(name, "m")
+        sizes = (f"SELECT m.thread_root AS root, COUNT(*) AS size, "
+                 f"MIN(m.date_ts) AS first_ts, MAX(m.date_ts) AS last_ts "
+                 f"{base} GROUP BY m.thread_root HAVING COUNT(*) >= 2")
+        members = (f"SELECT m.thread_root AS root, "
+                   f"lower(m.sender_email) AS email {base} "
+                   f"UNION "
+                   f"SELECT m2.thread_root AS root, lower(r.email) AS email "
+                   f'FROM temp."{name}" s JOIN messages m2 '
+                   f"ON m2.id = s.message_id "
+                   f"JOIN recipients r ON r.message_id = m2.id "
+                   f"WHERE {self._confirmed_thread_where('m2')}")
+        subj = (f'SELECT mx.subject FROM temp."{name}" sx '
+                f"JOIN messages mx ON mx.id = sx.message_id "
+                f"WHERE mx.thread_root = g.root "
+                f"AND mx.date_ts = g.first_ts "
+                f"ORDER BY mx.id LIMIT 1")
+        with self._lock:
+            part = (f"LEFT JOIN (SELECT pm.root AS proot, "
+                    f"COUNT(DISTINCT pm.email) AS n FROM ({members}) pm "
+                    f"GROUP BY pm.root) p ON p.proot = g.root")
+
+            def ranking(order):
+                rows = self.conn.execute(
+                    f'''SELECT g.root, g.size AS messages, g.first_ts,
+                               g.last_ts,
+                               (g.last_ts - g.first_ts) AS duration_seconds,
+                               ({subj}) AS subject,
+                               COALESCE(p.n, 0) AS participants
+                        FROM ({sizes}) g {part}
+                        ORDER BY {order} DESC, g.first_ts ASC
+                        LIMIT ?''', (int(limit),)).fetchall()
+                return [self._conversation_row(r) for r in rows]
+
+            return {
+                "longest_by_count": ranking("g.size"),
+                "longest_by_duration": ranking(
+                    "CASE WHEN g.last_ts IS NULL OR g.first_ts IS NULL "
+                    "THEN -1 ELSE g.last_ts - g.first_ts END"),
+            }
+
+    def _conversation_row(self, row):
+        # Pure projection: the caller already holds the connection lock, so
+        # the local day comes from the module seam directly — never re-enter
+        # the lock here (it is not re-entrant).
+        result = dict(row)
+        for key, ts_key in (("first_date", "first_ts"),
+                            ("last_date", "last_ts")):
+            ts = result.pop(ts_key)
+            result[key] = (None if ts is None else
+                           time.strftime("%Y-%m-%d", local_time(ts)))
+        return result
+
+    def analytics_thread_subjects(self, name, limit=10):
+        """Most frequent subjects among the confirmed conversations.
+
+        A subject is ranked by the number of conversation members carrying
+        it — never used to *form* a group (threading is header-only), it
+        only reports which headers dominate the scoped conversations.
+        """
+        base = self._confirmed_thread_sql(name, "m")
+        groups = (f"SELECT m.thread_root AS root, COUNT(*) AS size "
+                  f"{base} GROUP BY m.thread_root HAVING COUNT(*) >= 2")
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT lower(trim(COALESCE(g2.subject, ''))) AS subject_key,
+                           COUNT(DISTINCT g2.root) AS conversations,
+                           COUNT(*) AS messages,
+                           MIN(g2.subject) AS subject
+                    FROM (SELECT g.root, m3.subject
+                          FROM ({groups}) g
+                          JOIN (SELECT m3.thread_root AS root, m3.subject
+                                {self._confirmed_thread_sql(name, "m3")}
+                                ) m3 ON m3.root = g.root) g2
+                    GROUP BY subject_key
+                    ORDER BY messages DESC, subject_key ASC
+                    LIMIT ?''', (int(limit),)).fetchall()
+        out = []
+        for row in rows:
+            text = row["subject"] or ""
+            out.append({"subject": text if text else "(no subject)",
+                        "conversations": row["conversations"],
+                        "messages": row["messages"]})
+        return out
+
+    def _thread_pair_key(self, alias):
+        """The recorded reference one message answers: In-Reply-To when the
+        message carries one, the tail of References otherwise."""
+        return (f"CASE WHEN COALESCE({alias}.in_reply_to, '') <> '' "
+                f"THEN {alias}.in_reply_to "
+                f"ELSE COALESCE({alias}.ref_tail, '') END")
+
+    def analytics_replies(self, name, own_addresses, limit=10):
+        """Response pairing and response-time statistics of one scope.
+
+        Pairing policy (every figure of the response analytics and its
+        drill-downs follows exactly this definition):
+
+        * An *eligible source* is a scoped message that is not a draft and
+          carries a recorded normalized Message-ID (a reply can only
+          reference a message by its Message-ID). Sources are counted per
+          side: incoming messages for the account's replies, outgoing
+          messages for the correspondents'.
+        * A *verified pair* consists of one eligible source and its first
+          qualifying response, where the response is any archived message
+          of the account — not only the date window, because a reply to a
+          message at the end of the window legitimately arrives after it —
+          that is not a draft, whose recorded reference (In-Reply-To, or
+          the tail of References when In-Reply-To is absent) resolves to
+          exactly one distinct content among all archived messages with
+          that Message-ID: content-identical duplicates resolve
+          deterministically, while a genuine conflict (different content,
+          forged or duplicated Message-ID) keeps the pair unconfirmed and
+          counted as ambiguous. The responder must be an intended
+          participant of the source (a listed recipient; the account's own
+          replies are proven by sitting in the sent archive), source and
+          response must both be dated, the response must not predate the
+          source (a negative gap is untrustworthy: clock skew or a forged
+          date), and no earlier qualifying response to the same source may
+          exist — later replies to the same source are duplicate responses
+          and counted apart.
+        * An eligible source without a verified response is `unmatched`,
+          never reported as confirmed unanswered: the reply may exist
+          outside the archive or without recorded headers.
+
+        Percentiles: the median averages the two middle values when the
+        sample is even; the 90th percentile uses the nearest-rank method
+        (the smallest observed value that is at least as large as 90% of
+        the sample). Sample sizes are always reported alongside.
+        """
+        own = [str(a2).strip().lower() for a2 in (own_addresses or []) if a2]
+        r_expr, r_params = self._direction_expr(own, alias="r")
+        contested = self.CONTESTED_MSGIDS
+        with self._lock:
+            contested_ids = {row["msgid_norm"] for row in
+                             self.conn.execute(
+                                 f"SELECT msgid_norm FROM {contested}")}
+            eligible = self.conn.execute(
+                f'''SELECT s.direction AS direction, COUNT(*) AS n
+                    FROM temp."{name}" s JOIN messages o
+                         ON o.id = s.message_id
+                    WHERE s.direction <> 'draft' AND o.msgid_norm <> ''
+                    GROUP BY s.direction''').fetchall()
+            origins = self.conn.execute(
+                f'''SELECT o.id AS oid, o.msgid_norm AS ref,
+                           o.date_ts AS ots, lower(o.sender_email) AS osender,
+                           s.direction AS odir, o.subject AS subject
+                    FROM temp."{name}" s JOIN messages o
+                         ON o.id = s.message_id
+                    WHERE s.direction <> 'draft' AND o.msgid_norm <> ''
+                      AND o.date_ts IS NOT NULL''').fetchall()
+            replies = self.conn.execute(
+                f'''SELECT r.id AS rid, r.date_ts AS rts,
+                           lower(r.sender_email) AS rsender, r.subject AS subject,
+                           ({r_expr}) AS rdir,
+                           r.in_reply_to AS irt, r.ref_tail AS tail
+                    FROM messages r
+                    WHERE r.date_ts IS NOT NULL
+                    AND (r.in_reply_to <> '' OR r.ref_tail <> '')''',
+                r_params).fetchall()
+            missing_ts = self.conn.execute(
+                f'''SELECT COUNT(*) AS n FROM messages r
+                    WHERE r.date_ts IS NULL AND EXISTS (
+                        SELECT 1 FROM temp."{name}" s
+                        JOIN messages o ON o.id = s.message_id
+                        WHERE s.direction <> 'draft' AND o.msgid_norm <> ''
+                        AND (o.msgid_norm = r.in_reply_to
+                             OR (r.in_reply_to = ''
+                                 AND o.msgid_norm = r.ref_tail)))'''
+            ).fetchone()["n"]
+        origins_by_ref = {}
+        for row in origins:
+            origins_by_ref.setdefault(row["ref"], []).append(dict(row))
+        recipients = {}
+        if origins:
+            ids = [row["oid"] for row in origins]
+            # SQLite caps the host parameters of one statement (999 by
+            # default); an archive-wide scope can carry far more origins
+            # than that, so the recipient lookup is chunked. Each chunk is
+            # an index-driven lookup on recipients(message_id).
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                with self._lock:
+                    rows = self.conn.execute(
+                        "SELECT message_id, lower(email) AS email "
+                        "FROM recipients "
+                        f"WHERE message_id IN ({','.join('?' * len(chunk))})",
+                        chunk).fetchall()
+                for row in rows:
+                    recipients.setdefault(row["message_id"],
+                                          set()).add(row["email"])
+
+        counters = {"ambiguous_reference": 0, "draft_reply": 0,
+                    "self_reply": 0, "responder_not_participant": 0,
+                    "negative_duration": 0, "missing_timestamp": missing_ts,
+                    "duplicate_response": 0, "self_reference": 0}
+        candidates = {}
+        for row in replies:
+            rep = dict(row)
+            ref = rep["irt"] if rep["irt"] else rep["tail"]
+            if not ref:
+                continue
+            if ref in contested_ids:
+                counters["ambiguous_reference"] += 1
+                continue
+            olist = origins_by_ref.get(ref)
+            if not olist:
+                continue                      # a reply to an out-of-scope message
+            origin = min(olist, key=lambda item: item["oid"])
+            if rep["rid"] == origin["oid"]:
+                counters["self_reference"] += 1
+                continue
+            if rep["rdir"] == "draft":
+                counters["draft_reply"] += 1
+                continue
+            if rep["rsender"] == origin["osender"]:
+                counters["self_reply"] += 1
+                continue
+            if rep["rsender"] not in own and \
+                    rep["rsender"] not in recipients.get(origin["oid"], ()):
+                counters["responder_not_participant"] += 1
+                continue
+            delta = rep["rts"] - origin["ots"]
+            if delta < 0:
+                counters["negative_duration"] += 1
+                continue
+            candidates.setdefault(origin["oid"], []).append(
+                (rep["rts"], rep["rid"], rep, origin, delta))
+
+        def side_of(odir, rdir):
+            if odir == "incoming" and rdir == "outgoing":
+                return "yours"
+            if odir == "outgoing" and rdir == "incoming":
+                return "theirs"
+            return None
+
+        pairs = []
+        for oid, cands in candidates.items():
+            # The first qualifying response per source: earliest date, the
+            # lowest row id on ties; every later qualifying response to the
+            # same source is a duplicate and counted apart.
+            cands.sort(key=lambda item: (item[0], item[1]))
+            rts, rid, rep, origin, delta = cands[0]
+            counters["duplicate_response"] += len(cands) - 1
+            pairs.append({
+                "source_id": oid, "reply_id": rid,
+                "delta_seconds": delta,
+                "side": side_of(origin["odir"], rep["rdir"]),
+                "source_subject": origin["subject"],
+                "reply_subject": rep["subject"],
+                "reply_ts": rep["rts"],
+                "source_ts": origin["ots"],
+            })
+
+        def stats(values):
+            """Median (two-middle average), mean and nearest-rank p90."""
+            if not values:
+                return {"median_seconds": None, "mean_seconds": None,
+                        "p90_seconds": None, "min_seconds": None,
+                        "max_seconds": None, "sample": 0}
+            ordered = sorted(values)
+            n = len(ordered)
+            mid = (ordered[(n - 1) // 2] + ordered[n // 2]) / 2
+            p90 = ordered[min(((90 * n + 99) // 100) - 1, n - 1)]
+            return {"median_seconds": round(mid),
+                    "mean_seconds": round(sum(ordered) / n),
+                    "p90_seconds": round(p90),
+                    "min_seconds": ordered[0], "max_seconds": ordered[-1],
+                    "sample": n}
+
+        def bucket(delta):
+            return (0 if delta < 3600 else 1 if delta < 86400
+                    else 2 if delta < 604800 else 3)
+
+        by_side = {"yours": [], "theirs": []}
+        buckets = {"all": [0, 0, 0, 0], "yours": [0, 0, 0, 0],
+                   "theirs": [0, 0, 0, 0]}
+        trend = {}
+        for pair in pairs:
+            buckets["all"][bucket(pair["delta_seconds"])] += 1
+            if pair["side"]:
+                by_side[pair["side"]].append(pair["delta_seconds"])
+                buckets[pair["side"]][bucket(pair["delta_seconds"])] += 1
+            month = time.strftime("%Y-%m", local_time(pair["reply_ts"]))
+            trend.setdefault(month, []).append(pair["delta_seconds"])
+        all_deltas = [pair["delta_seconds"] for pair in pairs]
+        yours = stats(by_side["yours"])
+        theirs = stats(by_side["theirs"])
+        overall = stats(all_deltas)
+
+        eligible_counts = {row["direction"]: row["n"] for row in eligible}
+        el_yours = eligible_counts.get("incoming", 0)
+        el_theirs = eligible_counts.get("outgoing", 0)
+        y_verified = len(by_side["yours"])
+        t_verified = len(by_side["theirs"])
+
+        ordered = sorted(pairs, key=lambda item: item["delta_seconds"])
+
+        def represent(subset):
+            return [{
+                "source_id": pair["source_id"], "reply_id": pair["reply_id"],
+                "delta_seconds": pair["delta_seconds"],
+                "side": pair["side"] or "",
+                "source_subject": pair["source_subject"] or "",
+                "reply_subject": pair["reply_subject"] or "",
+                "source_date": time.strftime("%Y-%m-%d",
+                                             local_time(pair["source_ts"])),
+                "reply_date": time.strftime("%Y-%m-%d",
+                                            local_time(pair["reply_ts"])),
+            } for pair in subset]
+
+        return {
+            "pairs": len(pairs),
+            "timed": len(pairs),
+            "your_pairs": y_verified,
+            "their_pairs": t_verified,
+            "your_timed": y_verified,
+            "their_timed": t_verified,
+            "eligible_sources": {"yours": el_yours, "theirs": el_theirs,
+                                 "all": el_yours + el_theirs},
+            "verified": {"yours": y_verified, "theirs": t_verified,
+                         "all": len(pairs)},
+            "unmatched": {
+                "yours": max(el_yours - y_verified, 0),
+                "theirs": max(el_theirs - t_verified, 0),
+                "all": max(el_yours + el_theirs - len(pairs), 0)},
+            "coverage": {
+                "yours": round(100.0 * y_verified / el_yours, 1)
+                if el_yours else None,
+                "theirs": round(100.0 * t_verified / el_theirs, 1)
+                if el_theirs else None},
+            "exclusions": counters,
+            "median_seconds": {"all": overall["median_seconds"],
+                               "yours": yours["median_seconds"],
+                               "theirs": theirs["median_seconds"]},
+            "your_median_seconds": yours["median_seconds"],
+            "their_median_seconds": theirs["median_seconds"],
+            "mean_seconds": overall["mean_seconds"],
+            "your_mean_seconds": yours["mean_seconds"],
+            "their_mean_seconds": theirs["mean_seconds"],
+            "p90_seconds": {"all": overall["p90_seconds"],
+                            "yours": yours["p90_seconds"],
+                            "theirs": theirs["p90_seconds"]},
+            "min_seconds": overall["min_seconds"],
+            "max_seconds": overall["max_seconds"],
+            "samples": {"all": overall["sample"], "yours": yours["sample"],
+                        "theirs": theirs["sample"]},
+            "buckets": buckets,
+            "trend": [{"bucket": month, "pairs": len(values),
+                       "median_seconds": stats(values)["median_seconds"],
+                       "mean_seconds": stats(values)["mean_seconds"]}
+                      for month, values in sorted(trend.items())],
+            "representative_pairs": {
+                "fastest": represent(ordered[:int(limit)]),
+                # Descending: the "Slowest responses" table leads with the
+                # genuinely slowest pair, mirroring the fastest table.
+                "slowest": represent(ordered[-int(limit):][::-1]),
+            },
+        }
+
+    def analytics_top_conversations(self, name, limit=10):
+        """Largest conversations of one scope, for the ranking chart.
+
+        Each row reports the group size, its first/last local dates and the
+        subject of the earliest message of the group (lowest row id on
+        ties), so the ranking stays stable across re-computations. The
+        confirmed base of analytics_conversations applies here too: a
+        Message-ID or root contested by a distinct content never forms a
+        displayed conversation.
+        """
+        base = self._confirmed_thread_sql(name, "m")
+        groups = (f"SELECT m.thread_root AS root, COUNT(*) AS size, "
+                  f"MIN(m.date_ts) AS first_ts, MAX(m.date_ts) AS last_ts "
+                  f"{base} GROUP BY m.thread_root HAVING COUNT(*) >= 2 "
+                  f"ORDER BY size DESC, first_ts ASC LIMIT ?")
+        link = (f' FROM temp."{name}" sx JOIN messages mx ON mx.id = sx.message_id '
+                "WHERE mx.thread_root = g.root AND mx.date_ts = g.first_ts ")
+        with self._lock:
+            rows = self.conn.execute(
+                f'''SELECT g.root, g.size AS messages,
+                           an_day(g.first_ts) AS first_date,
+                           an_day(g.last_ts) AS last_date,
+                           (SELECT mx.subject{link}
+                            ORDER BY mx.id LIMIT 1) AS subject
+                    FROM ({groups}) g
+                    ORDER BY g.size DESC, g.first_ts ASC''',
+                (int(limit),)).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ thread extraction
+
+    def thread_pending_count(self, missing_retry_limit=None):
+        """Complete messages whose thread metadata has not been read yet.
+
+        Partial rows (attachment payloads not yet downloaded) are excluded
+        until they are upgraded; their headers are parsed at upgrade time.
+        This is the resume point of the background extraction: it counts
+        exactly the rows the next batch must read, so an interrupted run
+        continues where it stopped instead of restarting.
+
+        A row whose payload file was missing is pending as long as it may
+        still be retried: once ``missing_retry_limit`` attempts are spent it
+        is no longer pending (the linkage stays unknown and is reported
+        separately), so a permanently absent file cannot withhold the
+        conversation figures forever.
+        """
+        limit_clause = ""
+        if missing_retry_limit is not None:
+            limit_clause = (" AND NOT (thread_status='missing' AND "
+                            "thread_attempts >= %d)" % int(missing_retry_limit))
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM messages "
+                "WHERE complete = 1 AND thread_root IS NULL"
+                + limit_clause).fetchone()
+            return row["n"] if row else 0
+
+    def thread_extraction_batch(self, batch_size=250,
+                                missing_retry_limit=None):
+        """The next batch of never-read messages, in row order.
+
+        A row whose payload file was missing stays out of the fetch set for
+        the rest of its run: its file cannot return mid-run, so re-reading
+        it would spin. Recovery across runs goes through
+        :meth:`thread_requeue` (:func:`threads.requeue_recovered_files`),
+        bounded by the attempt counter. ``missing_retry_limit`` is kept for
+        signature compatibility with :meth:`thread_pending_count`.
+        """
+        del missing_retry_limit  # the fetch set is never-read rows only
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, eml_relpath, message_id FROM messages "
+                "WHERE complete = 1 AND thread_root IS NULL "
+                "AND thread_status IS NULL"
+                " ORDER BY id LIMIT ?", (int(batch_size),)).fetchall()
+            return [dict(r) for r in rows]
+
+    def thread_missing_rows(self):
+        """Rows still marked 'missing' (payload file absent at read time)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, eml_relpath, thread_attempts FROM messages "
+                "WHERE thread_status='missing' AND complete=1 "
+                "ORDER BY id").fetchall()
+            return [dict(r) for r in rows]
+
+    def thread_fetch_rows(self, message_ids=None, batch_size=250,
+                          missing_retry_limit=None):
+        """The next batch of rows to read, in row order.
+
+        Without ``message_ids`` the batch is the never-read rows (the resume
+        point of the archive-wide run: a row whose payload file was missing
+        is not re-fetched — its bounded recovery goes through
+        :meth:`thread_requeue` at the start of the next run). With
+        ``message_ids`` the batch is exactly those rows — the explicit user
+        re-parse path, which may include already processed rows and must not
+        pick up unrelated pending work.
+        """
+        del missing_retry_limit  # the fetch set is never-read rows only
+        with self._lock:
+            if message_ids is None:
+                rows = self.conn.execute(
+                    "SELECT id, eml_relpath, message_id FROM messages "
+                    "WHERE complete = 1 AND thread_root IS NULL "
+                    "AND thread_status IS NULL"
+                    " ORDER BY id LIMIT ?", (int(batch_size),)).fetchall()
+            else:
+                ids = [int(i) for i in message_ids if i is not None]
+                if not ids:
+                    return []
+                marks = ",".join("?" * len(ids))
+                rows = self.conn.execute(
+                    f"SELECT id, eml_relpath, message_id FROM messages "
+                    f"WHERE complete = 1 AND id IN ({marks}) "
+                    f"ORDER BY id LIMIT ?", ids + [int(batch_size)]
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def thread_requeue(self, message_ids):
+        """Reset rows to pending so the extraction reads them again.
+
+        Used for the bounded retry of rows whose payload file has since
+        become available: each requeue consumes one attempt, and the
+        extraction stops offering a row once the retry limit is spent.
+        """
+        ids = [int(i) for i in (message_ids or []) if i is not None]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE messages SET msgid_norm=NULL, in_reply_to=NULL, "
+                "ref_tail=NULL, thread_root=NULL, thread_status=NULL, "
+                "thread_attempts=thread_attempts+1 "
+                f"WHERE id IN ({marks}) AND complete=1", ids)
+            self.conn.commit()
+            return cur.rowcount
+
+    def thread_spend_attempt(self, message_ids):
+        """Consume one missing-file retry attempt of each given row.
+
+        The recovery scan of one extraction run checks every 'missing' row
+        whose budget is not yet spent; a row whose payload file is *still*
+        absent has used up one of its bounded retries by that very check;
+        the row keeps its unknown linkage and stays 'missing' (reported
+        apart as exhausted once the budget is spent, so it cannot withhold
+        the conversation figures forever). Rows that are not 'missing' are
+        left untouched.
+        """
+        ids = [int(i) for i in (message_ids or []) if i is not None]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE messages SET thread_attempts=thread_attempts+1 "
+                f"WHERE id IN ({marks}) AND complete=1 "
+                "AND thread_status='missing'", ids)
+            self.conn.commit()
+            return cur.rowcount
+
+    def thread_reparse(self, message_ids=None):
+        """User-requested re-read of thread metadata.
+
+        Resets rows of every status (including 'ok' and 'parse_error') back
+        to pending and clears the attempt counter, so an explicit user
+        request is not bound by the automatic retry limit. Without ids the
+        whole archive is re-read.
+        """
+        with self._lock:
+            if message_ids is None:
+                cur = self.conn.execute(
+                    "UPDATE messages SET msgid_norm=NULL, in_reply_to=NULL, "
+                    "ref_tail=NULL, thread_root=NULL, thread_status=NULL, "
+                    "thread_attempts=0 WHERE complete=1")
+            else:
+                ids = [int(i) for i in message_ids if i is not None]
+                if not ids:
+                    return 0
+                marks = ",".join("?" * len(ids))
+                cur = self.conn.execute(
+                    "UPDATE messages SET msgid_norm=NULL, in_reply_to=NULL, "
+                    "ref_tail=NULL, thread_root=NULL, thread_status=NULL, "
+                    "thread_attempts=0 "
+                    f"WHERE id IN ({marks}) AND complete=1", ids)
+            self.conn.commit()
+            return cur.rowcount
+
+    def thread_status_counts(self):
+        """Lifecycle counts of the thread extraction over the archive."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT COALESCE(thread_status, 'pending') AS status,
+                          COUNT(*) AS n
+                   FROM messages WHERE complete=1
+                   GROUP BY thread_status""").fetchall()
+            return {row["status"]: row["n"] for row in rows}
+
+    def apply_thread_batch(self, updates):
+        """Persist one batch of extracted thread metadata.
+
+        `updates` maps the message row id to (msgid_norm, in_reply_to,
+        ref_tail, thread_root, status): ``status`` is 'ok' when the header
+        block was read, 'parse_error' when the file carried no usable
+        header block and 'missing' when the payload file was not
+        accessible — the last case keeps the linkage columns NULL, so the
+        row stays pending for its bounded retry instead of being recorded
+        as 'inspected without linkage'. A plain None marks a message whose
+        EML file could not be read (legacy shape: missing).
+        """
+        if not updates:
+            return
+        with self._lock:
+            for row_id, values in updates.items():
+                if values is None:
+                    self.conn.execute(
+                        "UPDATE messages SET thread_status='missing', "
+                        "thread_attempts=thread_attempts+1, "
+                        "thread_root=NULL WHERE id=? AND complete=1",
+                        (row_id,))
+                    continue
+                msgid, irt, tail, root, status = values
+                if status == "missing":
+                    self.conn.execute(
+                        "UPDATE messages SET thread_status='missing', "
+                        "thread_attempts=thread_attempts+1, "
+                        "thread_root=NULL WHERE id=? AND complete=1",
+                        (row_id,))
+                    continue
+                if status == "parse_error":
+                    self.conn.execute(
+                        "UPDATE messages SET msgid_norm='', in_reply_to='', "
+                        "ref_tail='', thread_root='', "
+                        "thread_status='parse_error' WHERE id=? AND complete=1",
+                        (row_id,))
+                    continue
+                self.conn.execute(
+                    "UPDATE messages SET msgid_norm=?, in_reply_to=?, "
+                    "ref_tail=?, thread_root=?, thread_status='ok', "
+                    # A successful read resets the missing-file retry budget:
+                    # the counter counts consecutive failures, not reads.
+                    "thread_attempts=0 WHERE id=? AND complete=1",
+                    (msgid, irt, tail, root, row_id))
+            self.conn.commit()
 
 
 def content_hash_of(raw: bytes) -> str:

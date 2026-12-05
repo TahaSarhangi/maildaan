@@ -746,6 +746,16 @@ mark { background: var(--primary-soft); color: var(--primary);
 .an-note .ic { width: 13px; height: 13px; }
 .an-elapsed { font-size: 11px; color: var(--muted); margin-inline-start: auto; }
 
+/* Conversation metadata extraction banner: explains the one-time read,
+   shows live progress, and stays out of the way when it is not needed. */
+.an-threads-panel { display: flex; align-items: center; justify-content: space-between;
+  gap: 16px; padding: 14px 18px; flex-wrap: wrap; }
+.an-threads-text { flex: 1 1 320px; min-width: 260px; }
+.an-threads-text .card-title { font-size: 13.5px; margin: 0 0 4px; }
+.an-threads-note { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.55; }
+.an-threads-progress { margin-top: 10px; }
+.an-threads-actions { display: flex; gap: 8px; flex-wrap: wrap; flex: 0 0 auto; }
+
 .an-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 12px; }
 .an-kpi { background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius-lg); padding: 13px 15px; box-shadow: var(--shadow); }
@@ -788,6 +798,32 @@ mark { background: var(--primary-soft); color: var(--primary);
 .an-save-img { padding: 5px 8px; min-height: 28px; }
 .an-chart-empty { display: flex; align-items: center; justify-content: center;
   height: 100%; color: var(--muted); font-size: 12.5px; }
+
+/* Section tabs of the analytics workspace: one shared scope, five panes. */
+.an-tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border);
+  margin-bottom: 14px; }
+.an-tab { background: transparent; border: none; border-bottom: 2px solid transparent;
+  padding: 8px 14px; font-size: 12.5px; font-weight: 600; color: var(--muted);
+  cursor: pointer; border-radius: 0; }
+.an-tab:hover { color: var(--text); }
+.an-tab.active { color: var(--primary); border-bottom-color: var(--primary); }
+.an-pane { display: block; }
+
+/* The 7x24 heatmap needs room for seven rows and the legend. */
+.an-chart-heatmap { height: 380px; }
+
+/* Attachment records table of the attachments pane. */
+.an-table-wrap { overflow-x: auto; margin-top: 6px; }
+.an-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.an-table th { text-align: start; font-size: 11px; text-transform: uppercase;
+  letter-spacing: .4px; color: var(--muted); padding: 5px 10px 7px 0;
+  border-bottom: 1px solid var(--border); white-space: nowrap; }
+.an-table td { padding: 7px 10px 7px 0; border-bottom: 1px dashed var(--border);
+  unicode-bidi: plaintext; }
+.an-table tr:last-child td { border-bottom: none; }
+.an-table tr[data-did] { cursor: pointer; }
+.an-table tr[data-did]:hover td { background: var(--primary-soft, transparent); }
+.an-table td.num { text-align: end; white-space: nowrap; }
 
 /* Analytics loading skeleton and error states. */
 .an-busy { opacity: .55; pointer-events: none; transition: opacity .15s ease; }

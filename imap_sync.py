@@ -27,6 +27,7 @@ from imapclient import exceptions as _imap_exceptions
 import config
 import imaptls
 import storage
+import threads
 
 BATCH_SIZE = 100
 # Bounded in-run retry: a recoverable per-message problem is attempted at
@@ -322,9 +323,24 @@ def parse_message(raw: bytes, content_hash: str) -> dict:
                 recipients.append({"type": rtype, "name": name or "",
                                    "email": addr.lower()})
 
+    # Thread linkage (conversation analytics), recorded at sync time with
+    # the same conservative normalization the background extractor of
+    # threads.py uses for messages archived earlier, so a newly
+    # synchronized message joins its conversation without needing the
+    # archive-wide read. The values describe recorded headers only.
+    linkage = threads.thread_fields({
+        "message_id": message_id,
+        "in_reply_to": _decode_header(msg["In-Reply-To"]),
+        "references": _decode_header(msg["References"]),
+    })
+
     return {
         "content_hash": content_hash,
         "message_id": message_id,
+        "msgid_norm": linkage["msgid_norm"],
+        "in_reply_to": linkage["in_reply_to"],
+        "ref_tail": linkage["ref_tail"],
+        "thread_root": linkage["thread_root"],
         "date_utc": date_utc,
         "date_ts": date_ts,
         "sender_name": sender_name,
@@ -1039,9 +1055,22 @@ class SyncEngine:
         if bodystruct:
             self._collect_attachment_meta(bodystruct, attachments,
                                           content_hash=content_hash)
+        # Thread linkage (conversation analytics): the header block is
+        # available even without the attachment payloads, so the linkage is
+        # recorded now too — the same conservative normalization as
+        # parse_message and the background extractor of threads.py.
+        linkage = threads.thread_fields({
+            "message_id": message_id,
+            "in_reply_to": (msg.get("In-Reply-To") or "").strip(),
+            "references": (msg.get("References") or "").strip(),
+        })
         return {
             "content_hash": content_hash,
             "message_id": message_id,
+            "msgid_norm": linkage["msgid_norm"],
+            "in_reply_to": linkage["in_reply_to"],
+            "ref_tail": linkage["ref_tail"],
+            "thread_root": linkage["thread_root"],
             "date_utc": date_utc,
             "date_ts": date_ts,
             "sender_name": sender_name,

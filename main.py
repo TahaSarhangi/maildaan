@@ -32,6 +32,7 @@ import imaptls
 import search
 import security
 import storage
+import threads
 import updater
 
 logger = logging.getLogger("maildaan")
@@ -121,6 +122,16 @@ class AppApi:
         self.inspection_cancel = None
         self.inspection_thread = None
         self.inspection_account_id = None
+        # Conversation (thread) metadata extraction: one resumable
+        # background read of the archived EML headers per account. Strictly
+        # additive metadata (the linkage columns of the messages table),
+        # never a rewrite of archived content, and restart-safe: each
+        # processed row is marked, so an interrupted run continues exactly
+        # where it stopped.
+        self.threads_state = None
+        self.threads_cancel = None
+        self.threads_thread = None
+        self.threads_account_id = None
         self.bootstrapped = False  # set by getInitialState (frontend live)
         self._password = ""  # in-memory only, cleared when sync ends
         self._lock = threading.Lock()
@@ -621,6 +632,36 @@ class AppApi:
         """Why an ongoing inspection must stop, or None. Mirrors the health
         scan guard: an inspection must never outlive the account it reads,
         the application lock, or a synchronization that changes the archive."""
+        if self._locked():
+            return "application locked"
+        active = self.settings.get("active_account_id")
+        if active and str(active) != str(account_id):
+            return "active account changed"
+        if self.sync_running() and self.sync_account_id == account_id:
+            return "synchronization started"
+        return None
+
+    # -------------------------------------------------- thread metadata extraction
+
+    def threads_running(self) -> bool:
+        return bool(self.threads_thread and self.threads_thread.is_alive())
+
+    def _abort_threads(self, reason: str = "") -> None:
+        """Cancel an ongoing extraction. The extraction only ever writes
+        additive linkage metadata, so cancelling is always safe: the rows
+        already processed stay marked, and the next run continues from
+        there."""
+        if self.threads_cancel:
+            self.threads_cancel.set()
+        if reason:
+            logger.info("thread extraction cancelled (%s)", reason)
+
+    def _threads_abort_reason(self, account_id):
+        """Why an ongoing extraction must stop, or None. Same guards as an
+        inspection: it must never outlive the account it reads, the
+        application lock, or a synchronization that adds messages — a
+        cancelled run restarts from the first unprocessed row, so no work
+        is lost and no half-extracted state is ever presented as final."""
         if self._locked():
             return "application locked"
         active = self.settings.get("active_account_id")
@@ -1382,7 +1423,8 @@ class AppApi:
                 return analytics.compute(
                     db, options, account, lang,
                     options.get("granularity") or "auto",
-                    int(options.get("limit") or 10))
+                    int(options.get("limit") or 10),
+                    archive_root=paths["root"])
         except Exception as exc:
             logger.error("analytics computation failed\n%s",
                          traceback.format_exc())
@@ -1402,6 +1444,10 @@ class AppApi:
         if account is None:
             return {"error_key": "export.failed"}
         options = self._parse_options(options_json)
+        # The workbook covers EVERY advanced section, not just the tab the
+        # user happens to be looking at: the on-demand 'sections' key bounds
+        # the live workspace, never the exported report.
+        options.pop("sections", None)
         lang = self._analytics_lang(options)
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         target = dialogs.save_dialog(
@@ -1413,7 +1459,8 @@ class AppApi:
                 payload = analytics.compute(
                     db, options, account, lang,
                     options.get("granularity") or "auto",
-                    int(options.get("limit") or 10))
+                    int(options.get("limit") or 10),
+                    archive_root=paths["root"])
             summary = export.build_analytics_report(payload, lang, account,
                                                      target)
         except Exception as exc:
@@ -1421,6 +1468,141 @@ class AppApi:
             return {"error_key": "export.failed",
                     "error_detail": str(exc)}
         return summary
+
+    @requires_unlock
+    @user_facing
+    def threadsStatus(self):
+        """Pending thread metadata of the active account.
+
+        Returns the count of archived messages whose recorded Message-ID,
+        In-Reply-To and References headers have not been read yet. The
+        analytics workspace withholds the conversation figures while this
+        number is non-zero, so the user always knows why they are missing.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        snapshot = None
+        if self.threads_state and \
+                self.threads_state.account_id == account["id"]:
+            snapshot = self.threads_state.snapshot()
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                pending = db.thread_pending_count(
+                    analytics.THREAD_MISSING_RETRY_LIMIT)
+        except Exception:
+            logger.error("threads status failed\n%s", traceback.format_exc())
+            return {"error_key": "analytics.failed"}
+        if snapshot:
+            snapshot["pending"] = pending
+            return snapshot
+        return {"running": False, "status": "idle", "pending": pending,
+                "done": 0, "total": 0, "percent": 0.0, "linked": 0,
+                "unreadable": 0, "parse_error": 0, "requeued": 0,
+                "account_id": account["id"],
+                "elapsed_seconds": 0.0, "error_key": ""}
+
+    @requires_unlock
+    @user_facing
+    def threadsExtract(self):
+        """Start the resumable thread-metadata extraction of the active
+        account, or report that one is already running.
+
+        The extraction reads each archived EML header block once, in
+        batches, and persists the normalized linkage columns. It is
+        restart-safe: every processed row is marked, so closing, cancelling
+        or switching accounts only pauses the work — the next run continues
+        with the first unprocessed message.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.threads_running():
+            return {"error_key": "analytics.threadsAlreadyRunning"}
+        if self.sync_running() and self.sync_account_id == account["id"]:
+            return {"error_key": "analytics.threadsSyncRunning"}
+        self.threads_cancel = threading.Event()
+        state = threads.ThreadExtractionState()
+        state.begin(account["id"])
+        self.threads_state = state
+        self.threads_account_id = account["id"]
+
+        def run():
+            account_id = account["id"]
+            try:
+                with storage.ArchiveDB(paths["db"]) as db:
+                    threads.extract_thread_metadata(
+                        db, paths["root"], state,
+                        cancel=self.threads_cancel,
+                        abort_check=lambda: self._threads_abort_reason(
+                            account_id))
+            except Exception:
+                logger.error("thread extraction crashed\n%s",
+                             traceback.format_exc())
+                state.finish("error", "analytics.threadsFailed")
+            finally:
+                self.threads_account_id = None
+
+        self.threads_thread = threading.Thread(
+            target=run, name="maildaan-threads", daemon=True)
+        self.threads_thread.start()
+        return {"ok": True}
+
+    @requires_unlock
+    def threadsCancel(self):
+        self._abort_threads("user request")
+        return {"ok": True}
+
+    @requires_unlock
+    @user_facing
+    def threadsReparse(self, message_ids_json):
+        """User-requested re-read of thread metadata (native, unbounded).
+
+        Resets the given message rows (or the whole archive when none are
+        given) back to pending and re-reads their stored EML header blocks
+        in the background. Unlike the automatic retry of a missing payload
+        file, an explicit user request is not bound by the attempt budget:
+        every requested row is read again.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.threads_running():
+            return {"error_key": "analytics.threadsAlreadyRunning"}
+        try:
+            ids = json.loads(message_ids_json) if message_ids_json else None
+            if isinstance(ids, list):
+                ids = [int(i) for i in ids if i is not None]
+            elif ids is not None:
+                ids = None
+        except ValueError:
+            ids = None
+        self.threads_cancel = threading.Event()
+        state = threads.ThreadExtractionState()
+        state.begin(account["id"])
+        self.threads_state = state
+        self.threads_account_id = account["id"]
+
+        def run():
+            account_id = account["id"]
+            try:
+                with storage.ArchiveDB(paths["db"]) as db:
+                    threads.extract_thread_metadata(
+                        db, paths["root"], state, message_ids=ids,
+                        cancel=self.threads_cancel,
+                        abort_check=lambda: self._threads_abort_reason(
+                            account_id))
+            except Exception:
+                logger.error("thread re-parse crashed\n%s",
+                             traceback.format_exc())
+                state.finish("error", "analytics.threadsFailed")
+            finally:
+                self.threads_account_id = None
+
+        self.threads_thread = threading.Thread(
+            target=run, name="maildaan-threads-reparse", daemon=True)
+        self.threads_thread.start()
+        return {"ok": True}
 
     @requires_unlock
     @user_facing

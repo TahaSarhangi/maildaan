@@ -32,6 +32,7 @@ import json
 import os
 import quopri
 import re
+import time
 
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
@@ -207,6 +208,11 @@ def parse_date(value):
     try:
         return dt.datetime.strptime(value[:19], "%Y-%m-%d %H:%M:%S")
     except ValueError:
+        pass
+    try:
+        # A recorded first/last-seen stamp may carry the day only.
+        return dt.datetime.strptime(value[:10], "%Y-%m-%d")
+    except ValueError:
         return None
 
 
@@ -379,11 +385,46 @@ def message_direction(row, addresses) -> str:
     return "incoming"
 
 
+def parse_local_day(value):
+    """One 'YYYY-MM-DD' value into a date, or None when unusable."""
+    try:
+        return dt.datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def local_day_epoch(day, end_of_day=False):
+    """Epoch seconds of one local wall-clock day boundary.
+
+    The conversion runs through ``time.mktime`` with ``tm_isdst=-1``, so the
+    operating-system timezone decides (DST included): a day boundary always
+    falls on local midnight, never at a fixed UTC offset. SQLite's
+    'localtime' modifier converts through the same timezone, so day
+    buckets, report ranges, analytics scopes and drill-downs share one
+    local-day interpretation of the archive.
+    """
+    if day is None:
+        return None
+    ts = int(time.mktime((day.year, day.month, day.day, 0, 0, 0, 0, 0, -1)))
+    return ts + 86399 if end_of_day else ts
+
+
+def local_days_ago_epoch(days):
+    """Epoch of local midnight `days` days before the current local day."""
+    today = dt.date(*time.localtime()[:3])
+    return local_day_epoch(today - dt.timedelta(days=days))
+
+
 def resolve_scope(scope_cfg: dict) -> dict:
     """Normalize the dialog scope into the storage query scope.
 
-    Date ranges are computed in UTC so the report matches the stored
-    `date_ts` (epoch seconds) exactly.
+    Date ranges are computed as LOCAL day boundaries: the user picks
+    calendar dates and every figure of the workspace (report, charts,
+    drill-downs) interprets them in the operating-system timezone, so a
+    '2026-03-21' range covers that local day in full instead of a UTC
+    window that splits it. The stored ``date_ts`` is epoch seconds compared
+    against these local-midnight boundaries; bucket keys are derived from
+    the same timezone, so scope and bucket always agree.
     """
     scope_cfg = scope_cfg or {}
     scope = {
@@ -391,33 +432,18 @@ def resolve_scope(scope_cfg: dict) -> dict:
         "party": (str(scope_cfg.get("party") or "").strip() or None),
         "search": (scope_cfg.get("keyword") or "").strip() or None,
     }
-    now = dt.datetime.now(dt.timezone.utc)
     rng = scope_cfg.get("range") or "all"
     if rng == "30d":
-        scope["date_from"] = int((now - dt.timedelta(days=30)).timestamp())
+        scope["date_from"] = local_days_ago_epoch(30)
         scope["date_to"] = None
     elif rng == "year":
-        scope["date_from"] = int((now - dt.timedelta(days=365)).timestamp())
+        scope["date_from"] = local_days_ago_epoch(365)
         scope["date_to"] = None
     elif rng == "custom":
-        for key, sign in (("date_from", 1), ("date_to", -1)):
-            value = scope_cfg.get(key)
-            parsed = None
-            if value:
-                try:
-                    parsed = dt.datetime.strptime(
-                        str(value)[:10], "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
-                except ValueError:
-                    parsed = None
-            if parsed is None:
-                # An incomplete custom range deliberately matches everything
-                # on that side instead of silently dropping all messages.
-                scope["date_from" if sign > 0 else "date_to"] = None
-            elif sign > 0:
-                scope["date_from"] = int(parsed.timestamp())
-            else:
-                scope["date_to"] = int((parsed + dt.timedelta(days=1)
-                                        - dt.timedelta(seconds=1)).timestamp())
+        for key, at_end in (("date_from", False), ("date_to", True)):
+            scope["date_from" if not at_end else "date_to"] = \
+                local_day_epoch(parse_local_day(scope_cfg.get(key)),
+                                end_of_day=at_end)
     else:
         scope["date_from"] = None
         scope["date_to"] = None
@@ -1583,6 +1609,1284 @@ def _write_analytics_domains(wb, style, payload):
     return ws
 
 
+def _response_label(seconds, style):
+    """One response-time interval as a compact localized duration."""
+    t = style.t
+    try:
+        value = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "—"
+    if value < 0:
+        return "—"
+    if value < 60:
+        return t.get("respSeconds", "{n} s").replace("{n}", str(value))
+    if value < 3600:
+        return t.get("respMinutes", "{n} min").replace(
+            "{n}", str(value // 60))
+    if value < 86400:
+        return t.get("respHours", "{n} h").replace(
+            "{n}", str(round(value / 3600, 1)))
+    return t.get("respDays", "{n} d").replace(
+        "{n}", str(round(value / 86400, 1)))
+
+
+def _write_analytics_conversations(wb, style, payload):
+    """Conversations sheet: coverage, conversation metrics, response-time
+    statistics and the largest conversations of the scope.
+
+    Only written when the thread metadata of every scoped message has been
+    read; while extraction is pending the figure set is withheld rather
+    than half-reported, and the sheet explains that instead.
+    """
+    t = style.t
+    threads = payload.get("threads") or {}
+    ws = wb.create_sheet(t.get("sheetConversations", "Conversations"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 6
+    row = 1
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("conversationsSheet", "Conversations and response times"),
+    ], ncols)
+
+    if not threads.get("available"):
+        row = _section(ws, row, t.get("conversationsTitle",
+                                      "Conversations"), style, ncols)
+        note = t.get("threadsPendingNote",
+                     "Conversation metadata is still being read for this "
+                     "archive; conversation and response-time figures "
+                     "appear once every message of the scope has been "
+                     "processed.")
+        ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                       end_column=ncols)
+        cell = ws.cell(row=row, column=1, value="• " + note)
+        cell.font = style.base
+        cell.alignment = Alignment(horizontal=style.text_align,
+                                   vertical="top", wrap_text=True)
+        ws.row_dimensions[row].height = 30
+        return ws
+
+    conversations = threads.get("conversations") or {}
+    coverage = threads.get("coverage") or {}
+    row = _section(ws, row, t.get("conversationsTitle",
+                                  "Conversations"), style, ncols)
+    linked = conversations.get("linked") or 0
+    conv_messages = conversations.get("conv_messages") or 0
+    conversations_n = conversations.get("conversations") or 0
+    metrics = [
+        (t.get("threadsLinked", "Messages with recorded thread linkage"),
+         linked, True),
+        (t.get("threadsConversations", "Conversations (2+ messages)"),
+         conversations_n, True),
+        (t.get("threadsConvMessages", "Messages in conversations"),
+         conv_messages, True),
+        (t.get("threadsShare",
+               "Share of scoped messages in conversations"),
+         f"{round(100.0 * conv_messages / (payload['kpis']['total'] or 1), 1)}%",
+         False),
+        (t.get("threadsLargest", "Largest conversation (messages)"),
+         conversations.get("largest") or 0, True),
+        (t.get("threadsSingletons",
+               "Linked messages without a partner in scope"),
+         conversations.get("singletons") or 0, True),
+        (t.get("threadsUnlinked",
+               "Messages processed without recorded linkage"),
+         coverage.get("unlinked") or 0, True),
+        (t.get("threadsAvgSize", "Average conversation size"),
+         conversations.get("avg_size") or 0, True),
+        (t.get("threadsAvgParticipants", "Average participants"),
+         conversations.get("avg_participants") or 0, True),
+        (t.get("threadsMaxParticipants", "Most participants"),
+         conversations.get("max_participants") or 0, True),
+        (t.get("threadsIncomingOnly",
+               "Conversations with no outgoing participation"),
+         conversations.get("incoming_only") or 0, True),
+        (t.get("threadsOutgoingParticipating",
+               "Conversations with your participation"),
+         conversations.get("outgoing_participating") or 0, True),
+        (t.get("threadsFirstDate", "First conversation message"),
+         conversations.get("first_date") or "—", False),
+        (t.get("threadsLastDate", "Latest conversation message"),
+         conversations.get("last_date") or "—", False),
+    ]
+    for label, value, is_number in metrics:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number)
+
+    row += 1
+    row = _section(ws, row, t.get("threadCoverageTitle",
+                                  "Thread-linkage coverage"), style, ncols)
+    cov_metrics = [
+        (t.get("threadCovTotal", "Scoped messages"),
+         coverage.get("total") or 0, True),
+        (t.get("threadCovOk", "Header blocks read successfully"),
+         coverage.get("extracted_ok") or 0, True),
+        (t.get("threadCovLinked", "With usable linkage"),
+         coverage.get("linked") or 0, True),
+        (t.get("threadCovUnlinked", "Inspected without linkage"),
+         coverage.get("unlinked") or 0, True),
+        (t.get("threadCovAmbiguous", "Ambiguous Message-ID (excluded)"),
+         coverage.get("ambiguous") or 0, True),
+        (t.get("threadCovRootsMissing", "Roots missing from the archive"),
+         coverage.get("roots_missing") or 0, True),
+        (t.get("threadCovCycles", "Cyclic references"),
+         coverage.get("cycle_links") or 0, True),
+        (t.get("threadCovParseError", "Header parse failures"),
+         coverage.get("parse_error") or 0, True),
+        (t.get("threadCovMissingRetryable",
+               "Payload files missing (retryable)"),
+         coverage.get("missing_retryable") or 0, True),
+        (t.get("threadCovMissingExhausted",
+               "Payload files missing (retries exhausted)"),
+         coverage.get("missing_exhausted") or 0, True),
+        (t.get("threadCovPending", "Still pending extraction"),
+         coverage.get("pending") or 0, True),
+    ]
+    for label, value, is_number in cov_metrics:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number)
+
+    row += 1
+    row = _section(ws, row, t.get("threadsSizeDistribution",
+                                  "Conversation size distribution"),
+                   style, ncols)
+    _write_header(ws, row, [t.get("messagesInConv",
+                                  "Messages in conversation"),
+                            t.get("conversationsCol", "Conversations")],
+                  style)
+    row += 1
+    for band in conversations.get("size_distribution") or []:
+        _value_cell(ws, row, 1, band.get("band") or "", style, ltr=True)
+        _value_cell(ws, row, 2, band.get("conversations") or 0, style,
+                    num=True, center=True)
+        row += 1
+    _finish_table(ws, row - 1, 2, style, [28, 16])
+
+    row += 1
+    row = _section(ws, row, t.get("threadsDurationDistribution",
+                                  "Conversation duration distribution"),
+                   style, ncols)
+    _write_header(ws, row, [t.get("convSpan", "Conversation span"),
+                            t.get("conversationsCol", "Conversations")],
+                  style)
+    row += 1
+    for band in conversations.get("duration_distribution") or []:
+        _value_cell(ws, row, 1, band.get("band") or "", style, ltr=True)
+        _value_cell(ws, row, 2, band.get("conversations") or 0, style,
+                    num=True, center=True)
+        row += 1
+    _finish_table(ws, row - 1, 2, style, [28, 16])
+
+    row += 1
+    extremes = threads.get("extremes") or {}
+    row = _write_conversation_ranking(
+        ws, row, t.get("largestConversationsTitle", "Largest conversations"),
+        extremes.get("longest_by_count"), style, ncols)
+    row = _write_conversation_ranking(
+        ws, row, t.get("longestByDurationTitle",
+                       "Longest-running conversations (by span)"),
+        extremes.get("longest_by_duration"), style, ncols)
+
+    row += 1
+    row = _section(ws, row, t.get("threadSubjectsTitle",
+                                  "Most frequent subjects"), style, ncols)
+    _write_header(ws, row, [t.get("subject", "Subject"),
+                            t.get("conversationsCol", "Conversations"),
+                            t.get("messagesCount", "Messages")], style)
+    row += 1
+    for item in threads.get("subjects") or []:
+        _value_cell(ws, row, 1, item.get("subject") or
+                    t.get("noSubject", "(no subject)"), style)
+        _value_cell(ws, row, 2, item.get("conversations") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 3, item.get("messages") or 0, style,
+                    num=True, center=True)
+        row += 1
+    _finish_table(ws, row - 1, 3, style, [60, 16, 16])
+
+    row += 1
+    note = t.get("threadsConservativeNote",
+                 "Conversations are reconstructed from recorded Message-ID, "
+                 "In-Reply-To and References headers only: subject lines "
+                 "never create a thread. Messages whose Message-ID resolves "
+                 "to more than one distinct content hash are excluded as "
+                 "ambiguous, and cyclic references are broken "
+                 "conservatively. Figures describe recorded headers, not a "
+                 "verified conversation identity.")
+    row = _note_row(ws, row, note, style, ncols, 44)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+# Weekday labels of the activity matrix. The storage weekday convention is
+# SQLite's %w (0 = Sunday); the Persian week starts on Saturday (dow 6), so
+# the Persian column order re-reads the same seven values from Saturday.
+_WEEKDAY_NAMES = {
+    "en": ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+           "Friday", "Saturday"],
+    "fa": ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه",
+           "شنبه"],
+}
+_WEEKDAY_ORDER = {"en": (0, 1, 2, 3, 4, 5, 6), "fa": (6, 0, 1, 2, 3, 4, 5)}
+
+
+def _note_row(ws, row, text, style, ncols, height=30):
+    """One wrapped, merged note line of an analytics sheet."""
+    ws.merge_cells(start_row=row, start_column=1, end_row=row,
+                   end_column=ncols)
+    cell = ws.cell(row=row, column=1, value="• " + (text or ""))
+    cell.font = style.base
+    cell.alignment = Alignment(horizontal=style.text_align, vertical="top",
+                               wrap_text=True)
+    ws.row_dimensions[row].height = height
+    return row + 1
+
+
+def _kv_block(ws, row, metrics, style):
+    """A vertical label/value list on one analytics sheet."""
+    for label, value, is_number in metrics:
+        row = _kv_row(ws, row, label, value, style, value_is_number=is_number)
+    return row
+
+
+def _simple_table(ws, row, headers, rows, style, widths, height=24):
+    """A header + data rows table without freeze/autofilter (used after the
+    first table of one sheet, where the sheet-level layout is already set)."""
+    _write_header(ws, row, headers, style, height=height)
+    row += 1
+    for values in rows:
+        for index, value in enumerate(values):
+            if isinstance(value, tuple):
+                # (value, kwargs) allows num/center/ltr per cell.
+                cell_value, kwargs = value
+                _value_cell(ws, row, index + 1, cell_value, style, **kwargs)
+            else:
+                _value_cell(ws, row, index + 1, value, style)
+        row += 1
+    _set_widths(ws, widths)
+    return row
+
+
+def _write_conversation_ranking(ws, row, title, convs, style, ncols):
+    """One conversation ranking table (by member count or by span).
+
+    Every row carries the member count, the span between the first and the
+    last member, the distinct participants, the first/last local dates and
+    the subject of the earliest member, so each row traces back to exactly
+    one conversation.
+    """
+    t = style.t
+    row = _section(ws, row, title, style, ncols)
+    fa_extra = style.fa
+    headers = [t.get("messagesCount", "Messages"),
+               t.get("convSpan", "Span"),
+               t.get("participants", "Participants"),
+               t.get("firstMessage", "First message"),
+               t.get("latestMessage", "Latest message"),
+               t.get("subject", "Subject")]
+    widths = [12, 14, 14, 20, 20, 60]
+    if fa_extra:
+        headers = [t.get("messagesCount", "Messages"),
+                   t.get("convSpan", "Span"),
+                   t.get("participants", "Participants"),
+                   t.get("firstMessage", "First message"),
+                   t.get("dateGreg", "Gregorian date"),
+                   t.get("latestMessage", "Latest message"),
+                   t.get("dateGreg", "Gregorian date"),
+                   t.get("subject", "Subject")]
+        widths = [12, 14, 14, 19, 18, 19, 18, 60]
+    header_row = row
+    _write_header(ws, row, headers, style)
+    row += 1
+    for conv in convs or []:
+        col = 1
+        _value_cell(ws, row, col, conv.get("messages") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, col + 1,
+                    _response_label(conv.get("duration_seconds"), style),
+                    style, ltr=True)
+        _value_cell(ws, row, col + 2, conv.get("participants") or 0, style,
+                    num=True, center=True)
+        col += 3
+        if fa_extra:
+            _value_cell(ws, row, col, jalali_text(conv.get("first_date")),
+                        style, ltr=True)
+            _value_cell(ws, row, col + 1, conv.get("first_date") or "",
+                        style, date=True)
+            _value_cell(ws, row, col + 2, jalali_text(conv.get("last_date")),
+                        style, ltr=True)
+            _value_cell(ws, row, col + 3, conv.get("last_date") or "",
+                        style, date=True)
+            col += 4
+        else:
+            _value_cell(ws, row, col, conv.get("first_date") or "",
+                        style, date=True)
+            _value_cell(ws, row, col + 1, conv.get("last_date") or "",
+                        style, date=True)
+            col += 2
+        _value_cell(ws, row, col, conv.get("subject") or
+                    t.get("noSubject", "(no subject)"), style)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths,
+                  first_row=header_row)
+    if fa_extra:
+        for col_idx in (5, 7):
+            ws.column_dimensions[get_column_letter(col_idx)].hidden = True
+    return row
+
+
+def _write_analytics_heatmap(wb, style, payload):
+    """Activity & Time sheet of the analytics workbook.
+
+    The hour x weekday matrix of local times, the weekday and hour profiles
+    with their documented denominators, the peak cell, and the messages
+    excluded from every cell (undated messages, dated drafts), so the matrix
+    totals reconcile with the dated messages of the scope.
+    """
+    t = style.t
+    heat = payload["heatmap"]
+    ws = wb.create_sheet(t.get("sheetHeatmap", "Activity & Time"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 9
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("heatmapSheet", "Activity by weekday and hour (local time)"),
+    ], ncols)
+    lang = "fa" if style.fa else "en"
+    order = _WEEKDAY_ORDER[lang]
+    names = _WEEKDAY_NAMES[lang]
+    cells = {(c["dow"], c["hour"]): c for c in heat.get("cells") or []}
+    matrix_total = sum((c.get("total") or 0)
+                       for c in (heat.get("cells") or []))
+    widths = [18] + [14] * (ncols - 1)
+
+    row = _section(ws, row, t.get("heatmapMatrixTitle",
+                                  "Hour x weekday matrix"), style, ncols)
+    headers = [t.get("hour", "Hour")] + [names[d] for d in order]
+    headers.append(t.get("messagesCol", "Messages"))
+    header_row = row
+    _write_header(ws, row, headers, style)
+    row += 1
+    for hour in range(24):
+        _value_cell(ws, row, 1, "%02d:00" % hour, style, ltr=True)
+        col = 2
+        for dow in order:
+            cell = cells.get((dow, hour)) or {}
+            _value_cell(ws, row, col, cell.get("total") or 0, style,
+                        num=True, center=True)
+            col += 1
+        _value_cell(ws, row, col, heat["hour_total"][hour], style,
+                    num=True, center=True, bold=True)
+        row += 1
+    _value_cell(ws, row, 1, t.get("totalRow", "Total"), style, bold=True)
+    col = 2
+    for dow in order:
+        _value_cell(ws, row, col, heat["weekday_total"][dow], style,
+                    num=True, center=True, bold=True)
+        col += 1
+    _value_cell(ws, row, col, matrix_total, style, num=True, center=True,
+                bold=True)
+    row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths,
+                  first_row=header_row)
+
+    row += 1
+    row = _section(ws, row, t.get("heatmapWeekdayTitle", "Weekday profile"),
+                   style, ncols)
+    rows = []
+    for dow in order:
+        rows.append([
+            names[dow],
+            (heat["weekday_days"][dow], {"num": True, "center": True}),
+            (heat["weekday_incoming"][dow], {"num": True, "center": True}),
+            (heat["weekday_outgoing"][dow], {"num": True, "center": True}),
+            (heat["weekday_total"][dow], {"num": True, "center": True}),
+            (heat["weekday_average"][dow], {"num": True, "center": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("weekday", "Weekday"),
+         t.get("weekdayDays", "Calendar days"),
+         t.get("incomingCount", "Incoming"),
+         t.get("outgoingCount", "Outgoing"),
+         t.get("messagesCol", "Messages"),
+         t.get("avgPerWeekday", "Average per calendar day")],
+        rows, style, widths, height=32)
+
+    row += 1
+    row = _section(ws, row, t.get("heatmapHourTitle", "Hour profile"),
+                   style, ncols)
+    rows = []
+    for hour in range(24):
+        rows.append([
+            ("%02d:00" % hour, {"ltr": True}),
+            (heat["hour_incoming"][hour], {"num": True, "center": True}),
+            (heat["hour_outgoing"][hour], {"num": True, "center": True}),
+            (heat["hour_total"][hour], {"num": True, "center": True}),
+            (heat["hour_average"][hour], {"num": True, "center": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("hour", "Hour"),
+         t.get("incomingCount", "Incoming"),
+         t.get("outgoingCount", "Outgoing"),
+         t.get("messagesCol", "Messages"),
+         t.get("avgPerDay", "Average per day")],
+        rows, style, widths, height=32)
+
+    row += 1
+    row = _section(ws, row, t.get("heatmapPeaksTitle", "Peaks and averages"),
+                   style, ncols)
+    peak = heat.get("peak") or {}
+    peak_label = "—"
+    if peak.get("total"):
+        peak_label = "%s %02d:00" % (names[peak["dow"]], peak["hour"])
+    row = _kv_block(ws, row, [
+        (t.get("heatmapPeak", "Busiest weekday and hour"), peak_label, False),
+        (t.get("heatmapPeakCount", "Messages in the peak cell"),
+         peak.get("total") or 0, True),
+        (t.get("heatmapMessagesPerDay", "Average messages per day"),
+         heat.get("messages_per_day") or 0, True),
+        (t.get("heatmapDaysInScope",
+               "Days with messages (hour-average denominator)"),
+         heat.get("days_in_scope") or 0, True),
+        (t.get("heatmapSpan", "Observed span"),
+         "%s – %s" % (heat.get("span_first_day") or "—",
+                      heat.get("span_last_day") or "—"), False),
+    ], style)
+
+    row += 1
+    row = _section(ws, row, t.get("heatmapExcludedTitle",
+                                  "Excluded from the matrix"), style, ncols)
+    row = _kv_block(ws, row, [
+        (t.get("heatmapUndated", "Undated messages"),
+         heat.get("undated") or 0, True),
+        (t.get("heatmapDatedDrafts", "Dated drafts"),
+         heat.get("drafts") or 0, True),
+        (t.get("heatmapMatrixTotal", "Matrix total (dated non-drafts)"),
+         matrix_total, True),
+    ], style)
+    row = _note_row(ws, row, t.get(
+        "heatmapNote",
+        "Every cell counts the dated, non-draft messages whose local weekday "
+        "and hour match. Local time follows the operating-system timezone "
+        "(daylight saving included), so a skipped spring-forward hour and a "
+        "repeated fall-back hour are each assigned to their single true local "
+        "(weekday, hour). Weekday averages divide by the calendar days "
+        "carrying that weekday inside the span, never by message counts; hour "
+        "averages and the messages-per-day figure divide by the distinct "
+        "local days with messages. The matrix grand total equals the dated "
+        "non-draft messages of the scope, so the profiles sum back to it."),
+        style, ncols, 72)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_analytics_network(wb, style, payload):
+    """Communication network sheet of the analytics workbook.
+
+    The account's communication edges to correspondents and to email
+    domains: unique message counts per side (the correspondent sent; the
+    account sent with the correspondent listed), the total, first/latest
+    communication dates, and the display limit kept strictly apart from the
+    underlying totals.
+    """
+    t = style.t
+    network = payload["network"]
+    ws = wb.create_sheet(t.get("sheetNetwork", "Communication Network"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 7
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("networkSheet", "Communication network"),
+    ], ncols)
+
+    totals = network.get("totals") or {}
+    shown = network.get("shown") or {}
+    row = _section(ws, row, t.get("networkTotalsTitle", "Network totals"),
+                   style, ncols)
+    row = _kv_block(ws, row, [
+        (t.get("networkCorrespondents", "Unique correspondents in scope"),
+         totals.get("correspondents") or 0, True),
+        (t.get("networkDomains", "Unique domains in scope"),
+         totals.get("domains") or 0, True),
+        (t.get("networkDisplayedCorrespondents", "Displayed correspondents"),
+         shown.get("correspondents") or 0, True),
+        (t.get("networkDisplayedDomains", "Displayed domains"),
+         shown.get("domains") or 0, True),
+        (t.get("networkMessages",
+               "Messages over the displayed edges"),
+         totals.get("messages") or 0, True),
+        (t.get("networkLimit", "Display limit"),
+         network.get("limit") or 0, True),
+    ], style)
+    row = _note_row(ws, row, t.get(
+        "networkLimitNote",
+        "The display limit bounds the tables below only; the totals above "
+        "count every correspondent and domain of the scope. Node sizes and "
+        "edge widths in the workspace derive from the message counts shown "
+        "here."), style, ncols, 44)
+
+    provider_label = t.get("providerPublic", "Public email provider")
+    custom_label = t.get("providerCustom", "Custom domain")
+    org_label = t.get("confirmedOrg", "Organization domain (directory)")
+    edges = network.get("edges") or []
+
+    row += 1
+    row = _section(ws, row, t.get("networkCorrespondentEdges",
+                                  "Edges: account to correspondent"),
+                   style, ncols)
+    headers = [t.get("name", "Name"), t.get("email", "Email address"),
+               t.get("domain", "Domain"),
+               t.get("incomingCount", "Incoming"),
+               t.get("outgoingCount", "Outgoing"),
+               t.get("firstSeen", "First message"),
+               t.get("lastSeen", "Last message")]
+    widths = [26, 34, 24, 12, 12, 20, 20]
+    header_row = row
+    _write_header(ws, row, headers, style)
+    row += 1
+    for node in network.get("nodes") or []:
+        if node.get("type") != "correspondent":
+            continue
+        addr = node.get("id") or ""
+        edge = next((e for e in edges if e.get("target") == addr), {})
+        display = " ".join(node.get("names") or []) or \
+            t.get("noName", "(no display name)")
+        _value_cell(ws, row, 1, display, style)
+        _value_cell(ws, row, 2, addr, style, ltr=True)
+        _value_cell(ws, row, 3, node.get("domain") or "", style, ltr=True)
+        _value_cell(ws, row, 4, edge.get("incoming") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 5, edge.get("outgoing") or 0, style,
+                    num=True, center=True)
+        if style.fa:
+            _value_cell(ws, row, 6, jalali_text(edge.get("first_date")),
+                        style, ltr=True)
+            _value_cell(ws, row, 7, jalali_text(edge.get("last_date")),
+                        style, ltr=True)
+        else:
+            _value_cell(ws, row, 6, edge.get("first_date") or "", style,
+                        date=True)
+            _value_cell(ws, row, 7, edge.get("last_date") or "", style,
+                        date=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths,
+                  first_row=header_row)
+
+    row += 1
+    row = _section(ws, row, t.get("networkDomainEdges",
+                                  "Edges: account to domain"), style, ncols)
+    headers = [t.get("domain", "Domain"),
+               t.get("domainType", "Domain type"),
+               t.get("uniqueCorrespondents", "Contacts"),
+               t.get("messagesCount", "Messages"),
+               t.get("firstSeen", "First message"),
+               t.get("lastSeen", "Last message")]
+    widths = [30, 28, 12, 12, 20, 20]
+    header_row = row
+    _write_header(ws, row, headers, style)
+    row += 1
+    for node in network.get("nodes") or []:
+        if node.get("type") != "domain":
+            continue
+        edge = next((e for e in edges
+                     if e.get("target") == node.get("id")), {})
+        domain_type = (provider_label if node.get("is_public_provider")
+                       else org_label if node.get("is_organization")
+                       else custom_label)
+        _value_cell(ws, row, 1, node.get("label") or "", style, ltr=True)
+        _value_cell(ws, row, 2, domain_type, style)
+        _value_cell(ws, row, 3, node.get("contacts") or 0, style,
+                    num=True, center=True)
+        _value_cell(ws, row, 4, edge.get("total") or 0, style,
+                    num=True, center=True)
+        if style.fa:
+            _value_cell(ws, row, 5, jalali_text(edge.get("first_date")),
+                        style, ltr=True)
+            _value_cell(ws, row, 6, jalali_text(edge.get("last_date")),
+                        style, ltr=True)
+        else:
+            _value_cell(ws, row, 5, edge.get("first_date") or "", style,
+                        date=True)
+            _value_cell(ws, row, 6, edge.get("last_date") or "", style,
+                        date=True)
+        row += 1
+    _finish_table(ws, row - 1, len(headers), style, widths,
+                  first_row=header_row)
+    row = _note_row(ws, row, t.get(
+        "networkNote",
+        "Edges exist only between the account and a correspondent, and "
+        "between the account and an email domain: direct correspondence "
+        "between two external participants cannot be observed from this "
+        "account's archive and is never inferred. A domain is a domain, "
+        "never a verified organization; the type column is a classification "
+        "derived from this account's organization directory and the "
+        "public-provider list."), style, ncols, 72)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_analytics_responses(wb, style, payload):
+    """Response times sheet of the analytics workbook.
+
+    The verified header-linked response pairs per side: eligible sources,
+    verified and unmatched sources with coverage; every exclusion counter;
+    median, mean and the 90th percentile; the distribution; the monthly
+    trend; the representative pairs; and the exact pairing policy.
+    """
+    t = style.t
+    threads = payload.get("threads") or {}
+    ws = wb.create_sheet(t.get("sheetResponses", "Response Times"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 8
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("responsesSheet", "Verified response-time pairs"),
+    ], ncols)
+
+    replies = threads.get("replies")
+    if not threads.get("available") or replies is None:
+        row = _section(ws, row, t.get("responseTimesTitle", "Response times"),
+                       style, ncols)
+        row = _note_row(ws, row, t.get(
+            "threadsPendingNote",
+            "Conversation metadata is still being read for this archive; "
+            "conversation and response-time figures appear once every "
+            "message of the scope has been processed."), style, ncols, 30)
+        ws.page_setup.orientation = "landscape"
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        return ws
+
+    sides = [(t.get("respAll", "All sources"), "all"),
+             (t.get("respYours", "Your messages"), "yours"),
+             (t.get("respTheirs", "Correspondents' messages"), "theirs")]
+    eligible = replies.get("eligible_sources") or {}
+    verified = replies.get("verified") or {}
+    unmatched = replies.get("unmatched") or {}
+    coverage = replies.get("coverage") or {}
+
+    row = _section(ws, row, t.get("responseCoverageTitle",
+                                  "Pairing coverage"), style, ncols)
+    rows = []
+    for label, key in sides:
+        cov = coverage.get(key)
+        rows.append([
+            (label, {"bold": True}),
+            (eligible.get(key) or 0, {"num": True, "center": True}),
+            (verified.get(key) or 0, {"num": True, "center": True}),
+            (unmatched.get(key) or 0, {"num": True, "center": True}),
+            ("—" if cov is None else f"{cov}%", {"ltr": True,
+                                                 "center": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("series", "Series"),
+         t.get("eligibleSources", "Eligible sources"),
+         t.get("verifiedPairs", "Verified pairs"),
+         t.get("unmatchedSources", "Unmatched sources"),
+         t.get("coverage", "Coverage")],
+        rows, style, [30, 16, 16, 16, 14], height=32)
+
+    row += 1
+    row = _section(ws, row, t.get("responseExclusionsTitle",
+                                  "Excluded from pairing"), style, ncols)
+    exclusions = replies.get("exclusions") or {}
+    reasons = [
+        ("ambiguous_reference", t.get(
+            "exclAmbiguous",
+            "Ambiguous reference (resolves to multiple distinct contents)")),
+        ("draft_reply", t.get("exclDraftReply", "Response is a draft")),
+        ("self_reply", t.get(
+            "exclSelfReply", "Self-reply (answering one's own message)")),
+        ("responder_not_participant", t.get(
+            "exclResponder",
+            "Responder not among the source's recorded recipients")),
+        ("negative_duration", t.get(
+            "exclNegative", "Response timestamped before its source")),
+        ("missing_timestamp", t.get(
+            "exclMissingTs", "Missing timestamp on either side")),
+        ("duplicate_response", t.get(
+            "exclDuplicate", "Duplicate response content")),
+        ("self_reference", t.get("exclSelfReference",
+                                 "Message references itself")),
+    ]
+    rows = [[label, (exclusions.get(key) or 0, {"num": True,
+                                                "center": True})]
+            for key, label in reasons]
+    row = _simple_table(
+        ws, row,
+        [t.get("exclusionReason", "Exclusion reason"),
+         t.get("count", "Count")],
+        rows, style, [56, 12], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("responseStatsTitle",
+                                  "Response-time statistics"), style, ncols)
+    median = replies.get("median_seconds") or {}
+    p90 = replies.get("p90_seconds") or {}
+    mean_keys = {"all": replies.get("mean_seconds"),
+                 "yours": replies.get("your_mean_seconds"),
+                 "theirs": replies.get("their_mean_seconds")}
+    timed_keys = {"all": replies.get("timed"),
+                  "yours": replies.get("your_timed"),
+                  "theirs": replies.get("their_timed")}
+    rows = []
+    for label, key in sides:
+        rows.append([
+            (label, {"bold": True}),
+            (timed_keys.get(key) or 0, {"num": True, "center": True}),
+            (_response_label(median.get(key), style), {"ltr": True}),
+            (_response_label(mean_keys.get(key), style), {"ltr": True}),
+            (_response_label(p90.get(key), style), {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("series", "Series"),
+         t.get("threadsTimed", "Timed pairs"),
+         t.get("threadsMedian", "Median"),
+         t.get("threadsMean", "Mean"),
+         t.get("threadsP90", "90th percentile")],
+        rows, style, [30, 14, 16, 16, 16], height=32)
+    row = _kv_block(ws, row, [
+        (t.get("threadsFastest", "Fastest response"),
+         _response_label(replies.get("min_seconds"), style), False),
+        (t.get("threadsSlowest", "Slowest response"),
+         _response_label(replies.get("max_seconds"), style), False),
+    ], style)
+
+    row += 1
+    row = _section(ws, row, t.get("responseBucketsTitle",
+                                  "Response times distribution"), style,
+                   ncols)
+    rows = []
+    for label, key in sides:
+        values = (replies.get("buckets") or {}).get(key) or [0, 0, 0, 0]
+        rows.append([(label, {"bold": True})] +
+                    [(v, {"num": True, "center": True}) for v in values])
+    row = _simple_table(
+        ws, row,
+        [t.get("series", "Series"),
+         t.get("respLt1h", "Under 1 h"),
+         t.get("resp1to24h", "1–24 h"),
+         t.get("resp1to7d", "1–7 days"),
+         t.get("respGt7d", "Over 7 days")],
+        rows, style, [30, 14, 14, 14, 14], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("responseTrendTitle",
+                                  "Monthly trend"), style, ncols)
+    rows = []
+    for item in replies.get("trend") or []:
+        rows.append([
+            (item.get("bucket") or "", {"ltr": True}),
+            (item.get("pairs") or 0, {"num": True, "center": True}),
+            (_response_label(item.get("median_seconds"), style),
+             {"ltr": True}),
+            (_response_label(item.get("mean_seconds"), style),
+             {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("month", "Month"),
+         t.get("threadsPairs", "Pairs"),
+         t.get("threadsMedian", "Median"),
+         t.get("threadsMean", "Mean")],
+        rows, style, [18, 12, 16, 16], height=24)
+
+    rep = replies.get("representative_pairs") or {}
+    for title_key, list_key, title_default in (
+            ("responseFastestTitle", "fastest", "Fastest responses"),
+            ("responseSlowestTitle", "slowest", "Slowest responses")):
+        pair_rows = rep.get(list_key) or []
+        if not pair_rows:
+            continue
+        row += 1
+        row = _section(ws, row, t.get(title_key, title_default), style,
+                       ncols)
+        rows = []
+        for pair in pair_rows:
+            side = pair.get("side") or ""
+            side_label = (t.get("respYours", "Your replies")
+                          if side == "yours" else
+                          t.get("respTheirs", "Correspondents' replies")
+                          if side == "theirs" else
+                          t.get("respAllPairs", "All pairs"))
+            rows.append([
+                (_response_label(pair.get("delta_seconds"), style),
+                 {"ltr": True}),
+                (side_label, {}),
+                (pair.get("source_id"), {"num": True, "center": True}),
+                (pair.get("source_subject") or
+                 t.get("noSubject", "(no subject)"), {}),
+                (pair.get("source_date") or "", {"date": True}),
+                (pair.get("reply_id"), {"num": True, "center": True}),
+                (pair.get("reply_subject") or
+                 t.get("noSubject", "(no subject)"), {}),
+                (pair.get("reply_date") or "", {"date": True}),
+            ])
+        row = _simple_table(
+            ws, row,
+            [t.get("responseTime", "Response time"),
+             t.get("side", "Side"),
+             t.get("source", "Source"),
+             t.get("sourceSubject", "Source subject"),
+             t.get("sourceDate", "Source date"),
+             t.get("reply", "Response"),
+             t.get("replySubject", "Response subject"),
+             t.get("replyDate", "Response date")],
+            rows, style, [16, 22, 10, 32, 18, 10, 32, 18], height=24)
+        row = _note_row(ws, row, t.get(
+            "responseSourceNote",
+            "Source and response columns carry the message row numbers of "
+            "the archive, so each pair can be opened directly in the "
+            "application."), style, ncols, 30)
+
+    row += 1
+    row = _section(ws, row, t.get("responsePolicyTitle",
+                                  "Pairing policy"), style, ncols)
+    row = _note_row(ws, row, t.get(
+        "responsePolicyPairing",
+        "A source message is a fully scoped, non-draft message with a "
+        "recorded Message-ID. Its qualifying response is searched "
+        "archive-wide (it may fall outside the source date window), must be "
+        "non-draft and header-linked to the source through In-Reply-To or "
+        "References, and its sender must be an intended participant of the "
+        "source: the account's own reply to someone else's message pairs as "
+        "'yours', an external reply to a third party never counts, and a "
+        "self-answer never pairs with itself. The first qualifying response "
+        "by timestamp (lowest row id on exact ties) pairs with the source; "
+        "pairs with a negative duration, a missing timestamp on either side, "
+        "an ambiguous reference or duplicate response content are excluded "
+        "and counted by reason above. Unmatched sources are not confirmed "
+        "unanswered — the reply may simply not be archived here."),
+        style, ncols, 116)
+    row = _note_row(ws, row, t.get(
+        "responsePolicyPercentile",
+        "The median averages the two middle values on even sample sizes; "
+        "the 90th percentile uses the nearest-rank method over the sorted "
+        "durations of the timed pairs."), style, ncols, 44)
+    row = _note_row(ws, row, t.get(
+        "responsePolicySample",
+        "All statistics describe the timed verified pairs of this scope, so "
+        "the timed-pairs column — the sample size — must always be read "
+        "alongside them: with few pairs the median, mean and 90th "
+        "percentile describe few observations."), style, ncols, 58)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_analytics_attachments_detail(wb, style, payload):
+    """Attachment analytics sheet of the analytics workbook.
+
+    Logical records, messages with attachments, unique physical files,
+    known metadata volume, the actually available local payload volume,
+    intentionally undownloaded records and unknown sizes, the type and
+    extension distributions, the monthly volume trend, the largest
+    attachments and the correspondent/domain rankings — all from recorded
+    metadata, without hashing or parsing any file content for the
+    statistics.
+    """
+    t = style.t
+    detail = payload["attachments_detail"]
+    ws = wb.create_sheet(t.get("sheetAttachmentsDetail",
+                               "Attachment Analytics"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 8
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("attachmentsSheet",
+              "Attachment analytics (recorded metadata)"),
+    ], ncols)
+
+    overview = detail.get("overview") or {}
+    volume = detail.get("physical_volume") or {}
+    has_volume = bool(volume)
+    meta_size, _, _ = human_size(overview.get("known_metadata_bytes") or 0)
+    avail_size, _, _ = human_size(volume.get("available_bytes") or 0)
+    row = _section(ws, row, t.get("attOverviewTitle", "Overview"),
+                   style, ncols)
+    row = _kv_block(ws, row, [
+        (t.get("attLogicalRecords", "Logical attachment records"),
+         overview.get("records") or 0, True),
+        (t.get("attMessagesWith", "Messages with attachments"),
+         overview.get("messages_with_attachments") or 0, True),
+        (t.get("attUniqueFiles", "Unique physical files (recorded paths)"),
+         overview.get("unique_physical_files") or 0, True),
+        (t.get("attKnownMetadata", "Known metadata volume"),
+         meta_size, False),
+        (t.get("attAvailable", "Available local payload volume"),
+         avail_size if has_volume else "—", False),
+        (t.get("attAvailableFiles", "Available payload files"),
+         volume.get("available_files") if has_volume else "—", True),
+        (t.get("attMissingFiles", "Recorded payload files missing on disk"),
+         volume.get("missing_files") if has_volume else "—", True),
+        (t.get("attNotDownloaded",
+               "Intentionally undownloaded records"),
+         overview.get("not_downloaded_records") or 0, True),
+        (t.get("attUnknownSize", "Records with unknown size"),
+         overview.get("unknown_size_records") or 0, True),
+    ], style)
+
+    def _byte_size(value):
+        size, _, _ = human_size(value or 0)
+        return size
+
+    row += 1
+    row = _section(ws, row, t.get("attTypesTitle", "MIME types"),
+                   style, ncols)
+    rows = []
+    for item in detail.get("types") or []:
+        rows.append([
+            (item.get("mime_type") or "(unknown)", {"ltr": True}),
+            (item.get("records") or 0, {"num": True, "center": True}),
+            (item.get("unique_files") or 0, {"num": True, "center": True}),
+            (_byte_size(item.get("known_bytes")), {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("mimeType", "MIME type"), t.get("recordsCol", "Records"),
+         t.get("uniqueFilesCol", "Unique files"),
+         t.get("knownVolume", "Known volume")],
+        rows, style, [30, 14, 14, 18], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("attExtensionsTitle", "Extensions"),
+                   style, ncols)
+    rows = []
+    for item in detail.get("extensions") or []:
+        ext = item.get("extension")
+        rows.append([
+            (ext if ext else "(none)", {"ltr": True}),
+            (item.get("records") or 0, {"num": True, "center": True}),
+            (item.get("unique_files") or 0, {"num": True, "center": True}),
+            (_byte_size(item.get("known_bytes")), {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("extension", "Extension"), t.get("recordsCol", "Records"),
+         t.get("uniqueFilesCol", "Unique files"),
+         t.get("knownVolume", "Known volume")],
+        rows, style, [30, 14, 14, 18], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("attTrendTitle", "Monthly volume trend"),
+                   style, ncols)
+    rows = []
+    for item in detail.get("trend") or []:
+        rows.append([
+            (item.get("bucket") or "—", {"ltr": True}),
+            (item.get("records") or 0, {"num": True, "center": True}),
+            (_byte_size(item.get("known_bytes")), {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("month", "Month"), t.get("recordsCol", "Records"),
+         t.get("knownVolume", "Known volume")],
+        rows, style, [18, 14, 18], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("attLargestTitle",
+                                  "Largest attachments"), style, ncols)
+    rows = []
+    for item in detail.get("largest") or []:
+        size, _, _ = human_size(item.get("size") or 0)
+        rows.append([
+            (item.get("filename") or "(no filename)", {"ltr": True}),
+            (size, {"ltr": True}),
+            (item.get("mime_type") or "(unknown)", {"ltr": True}),
+            (item.get("message_id"), {"num": True, "center": True}),
+            (item.get("subject") or t.get("noSubject", "(no subject)"), {}),
+            (item.get("sender_email") or "", {"ltr": True}),
+            (item.get("local_date") or "—", {"ltr": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("filename", "Filename"), t.get("size", "Size"),
+         t.get("mimeType", "MIME type"), t.get("message", "Message"),
+         t.get("subject", "Subject"), t.get("sender", "Sender"),
+         t.get("localDate", "Local date")],
+        rows, style, [30, 12, 22, 10, 32, 26, 14], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("attByCorrespondentTitle",
+                                  "By correspondent"), style, ncols)
+    rows = []
+    for item in detail.get("by_correspondent") or []:
+        display = " ".join(
+            n for n in str(item.get("names") or "").split(",") if n) or \
+            t.get("noName", "(no display name)")
+        if style.fa:
+            rows.append([
+                (display, {}),
+                (item.get("addr") or "", {"ltr": True}),
+                (item.get("records") or 0, {"num": True, "center": True}),
+                (item.get("unique_files") or 0,
+                 {"num": True, "center": True}),
+                (_byte_size(item.get("known_bytes")), {"ltr": True}),
+                (jalali_text(item.get("first_seen")), {"ltr": True}),
+                (jalali_text(item.get("last_seen")), {"ltr": True}),
+            ])
+        else:
+            rows.append([
+                (display, {}),
+                (item.get("addr") or "", {"ltr": True}),
+                (item.get("records") or 0, {"num": True, "center": True}),
+                (item.get("unique_files") or 0,
+                 {"num": True, "center": True}),
+                (_byte_size(item.get("known_bytes")), {"ltr": True}),
+                ((item.get("first_seen") or "")[:10], {"date": True}),
+                ((item.get("last_seen") or "")[:10], {"date": True}),
+            ])
+    row = _simple_table(
+        ws, row,
+        [t.get("name", "Name"), t.get("email", "Email address"),
+         t.get("recordsCol", "Records"),
+         t.get("uniqueFilesCol", "Unique files"),
+         t.get("knownVolume", "Known volume"),
+         t.get("firstSeen", "First message"),
+         t.get("lastSeen", "Last message")],
+        rows, style, [26, 32, 12, 14, 16, 20, 20], height=24)
+
+    row += 1
+    row = _section(ws, row, t.get("attByDomainTitle", "By domain"),
+                   style, ncols)
+    rows = []
+    for item in detail.get("by_domain") or []:
+        rows.append([
+            (item.get("domain") or "(none)", {"ltr": True}),
+            (item.get("contacts") or 0, {"num": True, "center": True}),
+            (item.get("records") or 0, {"num": True, "center": True}),
+            (item.get("unique_files") or 0, {"num": True, "center": True}),
+            (_byte_size(item.get("known_bytes")), {"ltr": True}),
+            ((item.get("first_seen") or "")[:10], {"date": True}),
+            ((item.get("last_seen") or "")[:10], {"date": True}),
+        ])
+    row = _simple_table(
+        ws, row,
+        [t.get("domain", "Domain"),
+         t.get("uniqueCorrespondents", "Contacts"),
+         t.get("recordsCol", "Records"),
+         t.get("uniqueFilesCol", "Unique files"),
+         t.get("knownVolume", "Known volume"),
+         t.get("firstSeen", "First message"),
+         t.get("lastSeen", "Last message")],
+        rows, style, [30, 12, 12, 14, 16, 20, 20], height=24)
+
+    row = _note_row(ws, row, t.get(
+        "attNote",
+        "A logical record is one attachment row of one scoped message; a "
+        "unique physical file is one distinct recorded payload path "
+        "(records sharing a path share one file and its volume is never "
+        "counted twice). Known volume sums declared sizes — rows without a "
+        "usable declared size count as unknown, never as zero — while the "
+        "available payload volume covers the recorded payload files that "
+        "exist on disk. Attachment statistics are computed from recorded "
+        "metadata only: no file content is hashed or parsed for these "
+        "figures. The correspondent and domain rankings attribute each "
+        "record to every distinct external counterparty of its message, so "
+        "their sums can exceed the logical record count while each record "
+        "counts once per correspondent."), style, ncols, 100)
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
+def _write_analytics_definitions(wb, style, payload):
+    """Definitions and limitations sheet of the analytics workbook.
+
+    One place where every figure of the workbook is defined: the shared
+    scope, the local-time interpretation, the section-specific definitions
+    and the limits of header-derived analytics.
+    """
+    t = style.t
+    ws = wb.create_sheet(t.get("sheetDefinitions", "Definitions"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 8
+    row = _title_block(ws, style, [
+        t.get("analyticsTitle", "MailDaan Correspondence Analytics"),
+        t.get("definitionsSheet", "Definitions and limitations"),
+    ], ncols)
+
+    sections = [
+        (t.get("defScopeTitle", "Shared scope"), [
+            t.get("defScope1",
+                  "Every sheet of this workbook describes one and the same "
+                  "set of messages: the folders, date range, direction, "
+                  "drafts handling, correspondent, domain and keyword "
+                  "filters selected for this report, so figures on different "
+                  "sheets can always be compared directly."),
+            t.get("defScope2",
+                  "Direction is derived from the account's own addresses "
+                  "and registered aliases: a message the account sent is "
+                  "outgoing, any other message is incoming, and messages "
+                  "inside a draft folder always count as drafts, never as "
+                  "sent."),
+            t.get("defScope3",
+                  "Undated messages (no parseable date) count towards "
+                  "totals but never towards time-based figures; they are "
+                  "reported apart in the activity sheet. Incomplete "
+                  "messages are archived without full metadata and their "
+                  "attachment rows may be absent even though the original "
+                  "email had attachments."),
+        ]),
+        (t.get("defTimeTitle", "Local time and weekdays"), [
+            t.get("defTime1",
+                  "All dates and hours are local wall-clock times of the "
+                  "operating-system timezone, daylight saving included: a "
+                  "skipped spring-forward hour and a repeated fall-back "
+                  "hour are each assigned to their single true local "
+                  "(weekday, hour), and day boundaries fall on local "
+                  "midnight."),
+            t.get("defTime2",
+                  "Weekday order follows the locale: Sunday first in "
+                  "English, Saturday first in Persian."),
+        ]),
+        (t.get("defHeatmapTitle", "Activity heatmap"), [
+            t.get("defHeatmap1",
+                  "Each matrix cell counts the dated, non-draft messages "
+                  "of that local weekday and hour, split by direction. "
+                  "Weekday averages divide by the calendar days carrying "
+                  "that weekday inside the observed span; hour averages and "
+                  "the messages-per-day figure divide by the distinct local "
+                  "days with messages. The matrix grand total equals the "
+                  "dated non-draft messages of the scope."),
+        ]),
+        (t.get("defNetworkTitle", "Communication network"), [
+            t.get("defNetwork1",
+                  "Edges exist only between the account and a "
+                  "correspondent, and between the account and an email "
+                  "domain. Direct correspondence between two external "
+                  "participants cannot be observed from this account's "
+                  "archive and is never inferred."),
+            t.get("defNetwork2",
+                  "A domain is a domain, never a verified organization; "
+                  "the domain-type column is a classification derived from "
+                  "this account's organization directory and the "
+                  "public-provider list. The display limit bounds the "
+                  "displayed graph only — the totals count every "
+                  "correspondent and domain of the scope."),
+        ]),
+        (t.get("defConversationsTitle", "Conversations"), [
+            t.get("defConversations1",
+                  "Conversations are reconstructed from recorded "
+                  "Message-ID, In-Reply-To and References headers only: "
+                  "subject lines never create a thread. Messages join a "
+                  "conversation through a common thread root recorded for "
+                  "every member."),
+            t.get("defConversations2",
+                  "Messages whose Message-ID or claimed root resolves to "
+                  "more than one distinct content hash are excluded as "
+                  "ambiguous and counted apart; cyclic references are "
+                  "broken conservatively (each message roots its own "
+                  "group); a root referenced but not present in the archive "
+                  "is reported as missing, and the referencing message "
+                  "remains a singleton."),
+        ]),
+        (t.get("defResponsesTitle", "Response times"), [
+            t.get("defResponses1",
+                  "A source is a fully scoped, non-draft message with a "
+                  "recorded Message-ID. Its qualifying response is searched "
+                  "archive-wide — it may fall outside the source date "
+                  "window — and must be non-draft, header-linked to the "
+                  "source, dated, and sent by an intended participant of "
+                  "the source: the account's own reply to someone else's "
+                  "message pairs as 'yours', an external reply to a third "
+                  "party never counts, and a self-answer never pairs with "
+                  "itself."),
+            t.get("defResponses2",
+                  "The first qualifying response by timestamp (lowest row "
+                  "id on exact ties) pairs with the source. Pairs with a "
+                  "negative duration, a missing timestamp on either side, "
+                  "an ambiguous reference or duplicate response content are "
+                  "excluded and counted by reason. Unmatched sources are "
+                  "not confirmed unanswered — the reply may simply not be "
+                  "archived here."),
+            t.get("defResponses3",
+                  "The median averages the two middle values on even "
+                  "sample sizes; the 90th percentile uses the "
+                  "nearest-rank method. Statistics describe the timed "
+                  "verified pairs, so the sample size must always be read "
+                  "alongside them."),
+        ]),
+        (t.get("defAttachmentsTitle", "Attachments"), [
+            t.get("defAttachments1",
+                  "A logical record is one attachment row of one scoped "
+                  "message; a unique physical file is one distinct recorded "
+                  "payload path (records sharing a path share one file, and "
+                  "its volume is never counted twice). Known volume sums "
+                  "declared sizes — rows without a usable declared size "
+                  "count as unknown, never as zero. Available payload "
+                  "volume covers the recorded payload files that exist on "
+                  "disk; intentionally undownloaded records carry no "
+                  "payload path."),
+            t.get("defAttachments2",
+                  "Attachment statistics are computed from recorded "
+                  "metadata only: no file content is hashed or parsed for "
+                  "these figures."),
+        ]),
+        (t.get("defLifecycleTitle", "Thread-metadata lifecycle"), [
+            t.get("defLifecycle1",
+                  "Thread metadata is extracted once per archived message "
+                  "and cached in the archive: 'ok' when the header block "
+                  "was read, 'missing' when the payload file was not "
+                  "accessible, 'parse_error' when the file carries no "
+                  "usable header block, and 'pending' before the first "
+                  "read."),
+            t.get("defLifecycle2",
+                  "A missing payload file is re-offered automatically while "
+                  "it has retry attempts left, so a restored backup or a "
+                  "finished download is picked up without user action; "
+                  "after the budget is spent the row stays reported as "
+                  "missing until an explicit re-parse."),
+        ]),
+        (t.get("defLimitsTitle", "Limitations"), [
+            t.get("defLimits1",
+                  "Every figure describes the recorded headers and metadata "
+                  "of this account's own archive — not a verified "
+                  "conversation identity, not independently confirmed "
+                  "identity of correspondents, and not the integrity of the "
+                  "original server-side messages."),
+            t.get("defLimits2",
+                  "This workbook is generated locally on this machine; no "
+                  "archive content, credential or account data leaves the "
+                  "application."),
+        ]),
+    ]
+    for title, notes in sections:
+        row = _section(ws, row, title, style, ncols)
+        for note in notes:
+            if note:
+                row = _note_row(ws, row, note, style, ncols,
+                                max(16, 13 * (1 + len(note) // 110)))
+        row += 1
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    return ws
+
+
 def build_analytics_report(payload, lang, account, path) -> dict:
     """Create the analytics Excel workbook at `path`. Returns a summary.
 
@@ -1611,8 +2915,18 @@ def build_analytics_report(payload, lang, account, path) -> dict:
         (jalali_text(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
          if style.fa else dt.datetime.now().strftime("%Y-%m-%d %H:%M")))
     _write_analytics_activity(wb, style, payload)
+    if payload.get("heatmap"):
+        _write_analytics_heatmap(wb, style, payload)
     _write_analytics_correspondents(wb, style, payload)
     _write_analytics_domains(wb, style, payload)
+    if payload.get("network"):
+        _write_analytics_network(wb, style, payload)
+    _write_analytics_conversations(wb, style, payload)
+    if (payload.get("threads") or {}).get("replies"):
+        _write_analytics_responses(wb, style, payload)
+    if payload.get("attachments_detail"):
+        _write_analytics_attachments_detail(wb, style, payload)
+    _write_analytics_definitions(wb, style, payload)
 
     if kpis.get("total") == 0:
         ws = wb.create_sheet(t.get("noData", "No data")[:31])
@@ -1631,6 +2945,8 @@ def build_analytics_report(payload, lang, account, path) -> dict:
         "incoming": kpis.get("incoming") or 0,
         "outgoing": kpis.get("outgoing") or 0,
         "drafts": kpis.get("drafts") or 0,
+        "conversations": ((payload.get("threads") or {}).get("conversations")
+                          or {}).get("conversations") or 0,
         "sheets": [ws.title for ws in wb.worksheets],
     }
 
@@ -2259,8 +3575,10 @@ def _write_security_authentication(wb, style, inspection):
         _sec_label("secAuthTitle", style,
                    "Recorded authentication results"),
         _sec_label("secAuthNote", style,
-                   "Recorded by the receiving server. MailDaan is offline "
-                   "and never re-runs or verifies these checks."),
+                   "Recorded as claims inside the message headers. "
+                   "MailDaan is offline and never re-runs or verifies "
+                   "these checks; a recorded result is what some handler "
+                   "claimed, not a finding MailDaan endorses."),
     ], ncols)
 
     row = _section(ws, row, _sec_label("secAuthResults", style,

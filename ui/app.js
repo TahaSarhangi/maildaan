@@ -4183,6 +4183,39 @@ const AN_CHARTS = {
   direction: { id: "chartDirection", name: "direction" },
   correspondents: { id: "chartCorrespondents", name: "correspondents" },
   domains: { id: "chartDomains", name: "domains" },
+  conversations: { id: "chartConversations", name: "conversations" },
+  responses: { id: "chartResponses", name: "responses" },
+  heatmap: { id: "chartHeatmap", name: "heatmap" },
+  weekdayPattern: { id: "chartWeekdayPattern", name: "weekday-pattern" },
+  hourPattern: { id: "chartHourPattern", name: "hour-pattern" },
+  network: { id: "chartNetwork", name: "network" },
+  attTypes: { id: "chartAttTypes", name: "attachment-types" },
+  attExtensions: { id: "chartAttExtensions", name: "attachment-extensions" },
+  attTrend: { id: "chartAttTrend", name: "attachment-trend" },
+  attByCorrespondent: { id: "chartAttByCorrespondent", name: "attachments-by-correspondent" },
+  attByDomain: { id: "chartAttByDomain", name: "attachments-by-domain" },
+};
+
+// The five workspaces of the analytics view. Each tab owns its chart
+// containers; the pane is rendered from the matching payload block, which
+// compute() only produces when its section was requested (loaded on demand).
+const AN_PANE_IDS = {
+  overview: "anPaneOverview", activity: "anPaneActivity",
+  network: "anPaneNetwork", conversations: "anPaneConversations",
+  attachments: "anPaneAttachments",
+};
+const AN_PANE_CHARTS = {
+  overview: ["chartActivity", "chartDirection", "chartCorrespondents", "chartDomains"],
+  activity: ["chartHeatmap", "chartWeekdayPattern", "chartHourPattern"],
+  network: ["chartNetwork"],
+  conversations: ["chartConversations", "chartResponses"],
+  attachments: ["chartAttTypes", "chartAttExtensions", "chartAttTrend",
+                "chartAttByCorrespondent", "chartAttByDomain"],
+};
+// The payload block one section adds (overview is always present).
+const AN_SECTION_BLOCK = {
+  overview: null, activity: "heatmap", network: "network",
+  conversations: "threads", attachments: "attachments_detail",
 };
 
 function anState() {
@@ -4193,12 +4226,63 @@ function anState() {
       seq: 0,           // stale-response guard across filter changes
       loading: false,
       stale: false,     // archive changed (sync/deletion) since the payload
+      section: "overview",  // active workspace tab
       charts: {},       // echarts instances by container id
       cardDrills: {},   // KPI card id -> { extra, labelKey, labelParam }
+      attCardDrills: {},   // attachment KPI cards
       drill: null,      // active archive drill-down from one analytics figure
+      threads: null,    // thread extraction snapshot (polling) or null
+      threadsPoll: null, // polling timer handle for the extraction
     };
   }
   return state.analytics;
+}
+
+// One tab's data is present in a payload (the overview block is always
+// computed; conversations need the threads figures, not just the coverage).
+function anHasSection(p, section) {
+  if (!p) return false;
+  if (section === "overview") return true;
+  if (section === "conversations")
+    return !!(p.threads && p.threads.conversations);
+  return !!p[AN_SECTION_BLOCK[section]];
+}
+
+function syncAnalyticsPane() {
+  const an = anState();
+  const key = an.section || "overview";
+  document.querySelectorAll("[data-an-tab]").forEach((btn) => {
+    const on = btn.getAttribute("data-an-tab") === key;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  for (const pane of Object.keys(AN_PANE_IDS))
+    $(AN_PANE_IDS[pane]).classList.toggle("hidden", pane !== key);
+}
+
+function setAnalyticsSection(key) {
+  const an = anState();
+  // Clicking the tab that is already active is a no-op only while its data
+  // is in the payload: a section whose block is missing (a fetch that raced
+  // the navigation, a payload replaced after an error) must reload on the
+  // click, otherwise the workspace is stuck empty.
+  if (!AN_PANE_IDS[key] ||
+      (an.section === key && anHasSection(an.payload || {}, key))) return;
+  an.section = key;
+  syncAnalyticsPane();
+  // Release the hidden panes' canvases: switching back reloads their data
+  // (or re-renders from the cached block) and rebuilds the charts.
+  for (const id of Object.keys(an.charts)) {
+    const owner = Object.keys(AN_PANE_CHARTS)
+      .find((p) => AN_PANE_CHARTS[p].indexOf(id) >= 0);
+    if (owner && owner !== key) {
+      const c = an.charts[id];
+      if (c && !c.isDisposed()) c.dispose();
+      delete an.charts[id];
+    }
+  }
+  if (!an.payload || an.stale || !anHasSection(an.payload, key)) loadAnalytics();
+  else renderAnalytics(an.payload);
 }
 
 function anKey(key, fallback) { return t("analytics." + key, fallback); }
@@ -4229,6 +4313,20 @@ function anBytes(total) {
 // interface, like every other figure of the workspace.
 function anAxisNum(value) {
   return state.lang === "fa" ? toDigits(String(value)) : String(value);
+}
+// One response-time interval as a compact readable duration, mirroring the
+// response labels of the Excel workbook ('3 s', '2 min', '1 h', '3 d').
+function anDuration(seconds) {
+  let value = Number(seconds);
+  if (!isFinite(value) || value < 0) return "—";
+  value = Math.round(value);
+  if (value < 60) return anKey("durSeconds", "{n} s").replace("{n}", anNum(value));
+  if (value < 3600) return anKey("durMinutes", "{n} min")
+    .replace("{n}", anNum(Math.floor(value / 60)));
+  if (value < 86400) return anKey("durHours", "{n} h")
+    .replace("{n}", anNum(Math.round((value / 3600) * 10) / 10));
+  return anKey("durDays", "{n} d")
+    .replace("{n}", anNum(Math.round((value / 86400) * 10) / 10));
 }
 
 // Gregorian bucket keys rendered through the active calendar, mirroring the
@@ -4269,7 +4367,13 @@ function bucketLabel(key, granularity) {
     return fmt.day.format(d);
   } catch (e) { return toDigits(k); }
 }
-// Inclusive [from, to] epoch bounds of one activity bucket in UTC.
+// Inclusive [from, to] epoch bounds of one activity bucket in the LOCAL
+// timezone. The bucket keys are local-day strings (SQLite 'localtime'), so
+// the drill-down must cover exactly those local days: local Date
+// construction uses the same operating-system timezone as Python's
+// time.mktime and SQLite's 'localtime' modifier, so a bucket boundary
+// always falls on local midnight — including across a DST transition,
+// where a local day is 23 or 25 hours long.
 function bucketRange(key, granularity) {
   const k = String(key);
   let startISO = k.slice(0, 10), endISO = startISO;
@@ -4277,14 +4381,17 @@ function bucketRange(key, granularity) {
     startISO = k + "-01-01"; endISO = k + "-12-31";
   } else if (granularity === "month") {
     const y = Number(k.slice(0, 4)), m = Number(k.slice(5, 7));
-    const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const dim = new Date(y, m, 0).getDate();
     const mm = String(m).padStart(2, "0");
     startISO = y + "-" + mm + "-01";
     endISO = y + "-" + mm + "-" + String(dim).padStart(2, "0");
   }
+  const parts = (iso) => iso.split("-").map(Number);
+  const [sy, sm, sd] = parts(startISO);
+  const [ey, em, ed] = parts(endISO);
   return [
-    Math.floor(Date.parse(startISO + "T00:00:00Z") / 1000),
-    Math.floor(Date.parse(endISO + "T23:59:59Z") / 1000),
+    Math.floor(new Date(sy, sm - 1, sd, 0, 0, 0).getTime() / 1000),
+    Math.floor(new Date(ey, em - 1, ed, 23, 59, 59).getTime() / 1000),
   ];
 }
 
@@ -4292,6 +4399,8 @@ function bucketRange(key, granularity) {
 
 function analyticsOptions() {
   const folders = $("anFolders");
+  const an = anState();
+  const netLimit = $("anNetworkLimit");
   return {
     lang: state.lang,
     range: $("anRange").value,
@@ -4305,6 +4414,12 @@ function analyticsOptions() {
     keyword: $("anKeyword").value.trim(),
     granularity: $("anGranularity").value,
     limit: Number($("anLimit").value) || 10,
+    // The active tab's section is computed on demand; the overview block is
+    // always part of the payload. The network display limit bounds the
+    // rendered graph only — the totals still count the whole scope.
+    sections: [an.section || "overview"],
+    network_limit: netLimit ? Number(netLimit.value) || 25 : 25,
+    attachment_limit: Number($("anLimit").value) || 10,
   };
 }
 
@@ -4358,6 +4473,8 @@ function goAnalytics() {
   const an = anState();
   show("analytics");
   loadAnalyticsFolders();
+  pollThreadsStatus();
+  syncAnalyticsPane();
   if (an.stale || !an.payload) loadAnalytics();
   else renderAnalytics(an.payload);
 }
@@ -4387,9 +4504,98 @@ async function loadAnalytics() {
     renderAnalyticsError(res);
     return;
   }
-  an.payload = res;
+  // A response carries the overview plus only the sections it asked for,
+  // so a same-scope response is merged into the cached payload: the other
+  // workspaces keep their already-computed blocks. Without this merge a
+  // section switch that races its own fetch (the user clicks back before
+  // the first section arrives) would replace the payload and empty the tab
+  // the user returned to - and the tab's own click would not reload it.
+  // A scope change replaces the payload wholesale, since every cached block
+  // would describe the old scope.
+  if (an.payload && an.payload.scope && res.scope
+      && JSON.stringify(an.payload.scope) === JSON.stringify(res.scope)) {
+    Object.keys(res).forEach((k) => {
+      // The threads block is always present, but only carries the
+      // conversation and response figures when that section was asked
+      // for; a shallow coverage-only response must not evict the cached
+      // figures of the same scope (which would force a needless reload
+      // of the conversations tab on its next visit).
+      if (k === "threads" && an.payload.threads && res.threads
+          && typeof an.payload.threads === "object"
+          && typeof res.threads === "object") {
+        Object.keys(res.threads).forEach((sk) => {
+          an.payload.threads[sk] = res.threads[sk];
+        });
+        return;
+      }
+      an.payload[k] = res[k];
+    });
+  } else {
+    an.payload = res;
+  }
   an.stale = false;
-  renderAnalytics(res);
+  // The extraction may have finished between the request and now: pick up
+  // its latest snapshot so the panel state and the payload agree.
+  if (an.threads && an.threads.running) {
+    const s = await api().threadsStatus();
+    if (s && !s.error_key) an.threads = s;
+  }
+  // Render the merged payload, not the bare response: a section fetch can
+  // land after the user switched back to a tab whose block was already
+  // cached (the request was never superseded - no scope change, so the
+  // sequence guard keeps it). The response carries only the overview plus
+  // the section it asked for, so rendering it raw would clear the active
+  // tab's charts as if its block were missing. The merged payload holds
+  // every cached block, so the render rebuilds the active workspace.
+  renderAnalytics(an.payload);
+}
+
+// Poll the thread-metadata extraction while it runs, so the panel shows
+// live progress; a completed (or cancelled) run reloads the analytics so
+// the conversation figures appear (or stay withheld) exactly as the
+// archive now stands.
+let threadsPollErrorShown = false;
+async function pollThreadsStatus() {
+  const an = anState();
+  if (an.threadsPoll) clearTimeout(an.threadsPoll);
+  let s = null;
+  try {
+    s = await api().threadsStatus();
+  } catch (e) { s = null; }
+  if (!s || s.error_key) {
+    if (s && s.error_key && !threadsPollErrorShown) {
+      reportError(s, { toast: true });
+      threadsPollErrorShown = true;
+    }
+    an.threadsPoll = setTimeout(pollThreadsStatus, 3000);
+    return;
+  }
+  threadsPollErrorShown = false;
+  const wasRunning = an.threads && an.threads.running;
+  an.threads = s;
+  if (s.running) {
+    if (state.view === "analytics" && an.payload) renderThreadsPanel(an.payload);
+    an.threadsPoll = setTimeout(pollThreadsStatus, 700);
+    return;
+  }
+  an.threadsPoll = null;
+  if (wasRunning && state.view === "analytics") {
+    // The run just ended: recompute so the conversation section stops
+    // being withheld — or, when cancelled, shows the remaining count.
+    loadAnalytics();
+  } else if (state.view === "analytics" && an.payload) {
+    renderThreadsPanel(an.payload);
+  }
+}
+
+async function startThreadsExtraction() {
+  const res = await api().threadsExtract();
+  if (!res || res.error_key) { if (res) reportError(res); return; }
+  pollThreadsStatus();
+}
+
+function cancelThreadsExtraction() {
+  api().threadsCancel();
 }
 
 function renderAnalyticsLoading() {
@@ -4443,16 +4649,85 @@ function renderAnalytics(p) {
   syncMoreFiltersLabel();
   if (!p) return;
   const total = (p.kpis || {}).total || 0;
+  const an = anState();
   renderAnalyticsStatus(p);
+  renderThreadsPanel(p);
   if (!total) { renderAnalyticsEmpty("noResults"); return; }
   $("anEmpty").classList.add("hidden");
   $("anContent").classList.remove("hidden");
+  // The overview header is always rendered: its figures belong to the
+  // shared scope, and the pane is visible on the overview tab.
   renderAnalyticsKpis(p);
   renderAnalyticsComparison(p);
   renderActivityChart(p);
   renderDirectionChart(p);
   renderCorrespondentsChart(p);
   renderDomainsChart(p);
+  // The on-demand sections render only when their block is present AND
+  // their pane is the active one: a chart built into a hidden pane is
+  // created at zero size (the force-layout graph's coordinate system is
+  // degenerate there), and switching back re-renders from the cached
+  // block anyway. An absent block on the active tab is the section's
+  // 'not loaded yet' state, shown as an empty placeholder.
+  if (p.heatmap && an.section === "activity") {
+    renderHeatmapChart(p);
+    renderWeekdayPatternChart(p);
+    renderHourPatternChart(p);
+  } else if (an.section === "activity") {
+    anEmptyChart("chartHeatmap");
+    anEmptyChart("chartWeekdayPattern");
+    anEmptyChart("chartHourPattern");
+  }
+  if (p.network && an.section === "network") renderNetworkChart(p);
+  else if (an.section === "network") anEmptyChart("chartNetwork");
+  if (p.threads && p.threads.available && an.section === "conversations") {
+    renderConversationsChart(p);
+    renderResponsesChart(p);
+  } else if (an.section === "conversations") {
+    anEmptyChart("chartConversations");
+    anEmptyChart("chartResponses");
+  }
+  if (p.attachments_detail && an.section === "attachments")
+    renderAttachmentsDetail(p);
+  else if (an.section === "attachments") clearAttachmentsDetail();
+}
+
+// Conversation (thread) figures are withheld while the metadata extraction
+// is pending: the cards and charts render an explanatory state instead of
+// half-true numbers, and the panel offers the one-time resumable read.
+function renderThreadsPanel(p) {
+  const an = anState();
+  const panel = $("anThreadsPanel");
+  if (!panel) return;
+  const th = p.threads || {};
+  const coverage = th.coverage || {};
+  const pending = th.pending || 0;
+  const total = (coverage.total || 0);
+  const running = an.threads && an.threads.running;
+  const show = running || pending > 0;
+  panel.classList.toggle("hidden", !show);
+  $("anThreadsRun").classList.toggle("hidden", !!running);
+  $("anThreadsCancel").classList.toggle("hidden", !running);
+  const prog = $("anThreadsProgress");
+  if (running) {
+    prog.classList.remove("hidden");
+    const pct = Math.min(an.threads.percent || 0, 100);
+    $("anThreadsFill").style.width = pct + "%";
+    $("anThreadsCount").textContent =
+      anKey("threadsCount", "{done} / {total} messages read · {percent}%")
+        .replace("{done}", anNum(an.threads.done || 0))
+        .replace("{total}", anNum(an.threads.total || 0))
+        .replace("{percent}", toDigits(pct));
+  } else if (pending > 0) {
+    prog.classList.remove("hidden");
+    $("anThreadsFill").style.width = "0%";
+    $("anThreadsCount").textContent =
+      anKey("threadsPendingCount", "{n} of {total} message(s) not read yet")
+        .replace("{n}", anNum(pending))
+        .replace("{total}", anNum(total));
+  } else {
+    prog.classList.add("hidden");
+  }
 }
 
 function renderAnalyticsStatus(p) {
@@ -4517,6 +4792,28 @@ function renderAnalyticsKpis(p) {
     { label: ak("kSpan", "Correspondence span"), value: anDate(k.first_date),
       sub: ak("kLatest", "Latest:") + " " + anDate(k.latest_date) },
   ];
+  const th = p.threads || {};
+  if (th.available) {
+    // Conversation KPI cards: the figures exist only once every scoped
+    // message has been read by the extractor, and each drills into the
+    // exact message set behind it.
+    const conv = th.conversations || {};
+    const rep = th.replies || {};
+    cards.push(
+      { label: ak("kConversations", "Conversations"),
+        value: conv.conversations || 0,
+        sub: ak("kConversationsSub", "2+ linked messages"),
+        drill: { in_conversation: true }, drillKey: "drillConversations" },
+      { label: ak("kConvMessages", "Messages in conversations"),
+        value: conv.conv_messages || 0,
+        drill: { in_conversation: true }, drillKey: "drillConversations" },
+      { label: ak("kMedianReply", "Median response time"),
+        value: anDuration((rep.median_seconds || {}).all),
+        sub: ak("kMedianReplySub", "Your replies: {y} · theirs: {t}")
+          .replace("{y}", anDuration(rep.your_median_seconds))
+          .replace("{t}", anDuration(rep.their_median_seconds)) },
+    );
+  }
   an.cardDrills = {};
   let html = "";
   cards.forEach((c, i) => {
@@ -4891,6 +5188,796 @@ function renderDomainsChart(p) {
   });
 }
 
+/* ------------------------------------------------------ conversation charts */
+
+// Largest conversations of the scope: each bar is one reconstructed
+// conversation (recorded thread root), clickable down to exactly its
+// scoped messages. Withheld while the extraction is pending.
+function renderConversationsChart(p) {
+  const chart = anChart("chartConversations");
+  const sub = $("anConversationsSub");
+  const th = p.threads || {};
+  if (!th.available) { if (sub) sub.textContent = ""; anEmptyChart("chartConversations"); return; }
+  const rows = (th.top || []).slice().reverse();   // largest on top
+  const conv = th.conversations || {};
+  if (sub) {
+    const note = anKey("threadsConservativeShort",
+      "Reconstructed from recorded Message-ID, In-Reply-To and References headers; a subject line never joins messages.");
+    sub.textContent = note;
+  }
+  if (!rows.length) { anEmptyChart("chartConversations"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  const names = { messages: anKey("messagesCol", "Messages") };
+  chart.setOption({
+    color: [pal.primary],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const c = params.data;
+        return '<div style="max-width:300px"><b>' +
+          esc(c.subject || anKey("noSubject", "(no subject)")) + "</b><br>" +
+          names.messages + ": " + anNum(c.messages) + "<br>" +
+          esc(anDate(c.first_date)) + " – " + esc(anDate(c.last_date)) +
+          "</div>";
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => truncateSubject(r.subject)),
+      axisLabel: Object.assign({ width: 220, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22,
+      itemStyle: { color: pal.primary, borderRadius: 3 },
+      emphasis: { itemStyle: { color: pal.primary } },
+      data: rows.map((r) => Object.assign({}, r, { value: r.messages })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const c = params.data;
+    if (!c || !c.root) return;
+    analyticsDrill({ thread_root: c.root }, "drillConversation",
+      c.subject || anKey("noSubject", "(no subject)"));
+  });
+}
+
+function truncateSubject(subject) {
+  const text = String(subject || "").trim();
+  if (!text) return anKey("noSubject", "(no subject)");
+  return text.length > 48 ? text.slice(0, 47) + "…" : text;
+}
+
+// Response-time distribution of the recorded pairs: three series (all
+// pairs, your replies, correspondents' replies) over four fixed buckets.
+function renderResponsesChart(p) {
+  const chart = anChart("chartResponses");
+  const th = p.threads || {};
+  if (!th.available) { anEmptyChart("chartResponses"); return; }
+  const rep = th.replies || {};
+  const buckets = rep.buckets || { all: [0, 0, 0, 0], yours: [0, 0, 0, 0], theirs: [0, 0, 0, 0] };
+  const hasData = ["all", "yours", "theirs"].some((k) =>
+    (buckets[k] || []).some((v) => v > 0));
+  if (!hasData) { anEmptyChart("chartResponses"); return; }
+  const pal = anPalette();
+  const cats = [anKey("respLt1h", "Under 1 h"), anKey("resp1to24h", "1–24 h"),
+    anKey("resp1to7d", "1–7 days"), anKey("respGt7d", "Over 7 days")];
+  const seriesOf = (key, label, color) => ({
+    name: label, type: "bar", stack: "resp", barMaxWidth: 40,
+    itemStyle: { color: color },
+    emphasis: { focus: "series" },
+    data: (buckets[key] || [0, 0, 0, 0]).slice(),
+  });
+  chart.setOption({
+    color: [pal.primary, pal.success, pal.warning],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const lines = ['<div style="font-weight:700;margin-bottom:4px">' +
+          esc(cats[params[0].dataIndex]) + "</div>"];
+        params.forEach((pr) => {
+          lines.push(pr.marker + " " + esc(pr.seriesName) + ": " + anNum(pr.value));
+        });
+        const median = (rep.median_seconds || {})[
+          params[0].seriesIndex === 1 ? "yours" :
+          params[0].seriesIndex === 2 ? "theirs" : "all"];
+        lines.push('<span style="color:' + pal.muted + '">' +
+          esc(anKey("threadsMedianShort", "Median")) + ": " +
+          esc(anDuration(median)) + "</span>");
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    legend: { data: [anKey("respAllPairs", "All pairs"),
+        anKey("respYours", "Your replies"),
+        anKey("respTheirs", "Correspondents' replies")],
+      top: 0, right: 6, itemWidth: 11, itemHeight: 11,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    grid: { left: 12, right: 16, top: 30, bottom: 14, containLabel: true },
+    xAxis: { type: "category", data: cats,
+      axisLabel: Object.assign({ hideOverlap: true }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+        { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    series: [
+      seriesOf("all", anKey("respAllPairs", "All pairs"), pal.primary),
+      seriesOf("yours", anKey("respYours", "Your replies"), pal.success),
+      seriesOf("theirs", anKey("respTheirs", "Correspondents' replies"), pal.warning),
+    ],
+  }, true);
+  chart.off("click");
+  // Clicking one bucket opens the recorded replies of that latency class:
+  // the predicate re-applies the shared scope, so the list is exactly the
+  // pairs the bucket counted.
+  chart.on("click", (params) => {
+    if (!params || params.seriesName == null) return;
+    const which = params.seriesIndex === 1 ? "yours"
+      : params.seriesIndex === 2 ? "theirs" : "all";
+    const bucket = ["lt1h", "1to24h", "1to7d", "gt7d"][params.dataIndex];
+    analyticsDrill({ is_reply: true, reply_latency: bucket, reply_side: which },
+      "drillReplyBucket", cats[params.dataIndex]);
+  });
+}
+
+/* ------------------------------------------------------- activity & time */
+
+// SQLite weekday convention (%w): 0 = Sunday ... 6 = Saturday. The Persian
+// week starts on Saturday, so its display order rotates the same seven days.
+const AN_DOW_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+function anWeekdayOrder() {
+  return state.lang === "fa" ? [6, 0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6];
+}
+function anWeekdayName(dow) {
+  return anKey("weekday_" + AN_DOW_KEYS[dow], AN_DOW_KEYS[dow]);
+}
+
+// 7x24 activity matrix: one cell per local weekday x local hour. Cells count
+// the dated, non-draft messages of the scope, split into incoming and
+// outgoing; clicking a cell opens exactly those messages.
+function renderHeatmapChart(p) {
+  const chart = anChart("chartHeatmap");
+  const sub = $("anHeatmapSub");
+  const hm = p.heatmap || {};
+  const cells = hm.cells || [];
+  if (!chart) { if (sub) sub.textContent = ""; return; }
+  const order = anWeekdayOrder();
+  const rowIndex = {};                       // dow -> display row
+  order.forEach((dow, i) => { rowIndex[dow] = i; });
+  const maxTotal = cells.reduce((m, c) => Math.max(m, c.total || 0), 0);
+  const data = [];
+  for (const cell of cells) {
+    if (!cell.total) continue;
+    data.push(Object.assign({}, cell, {
+      value: [cell.hour, rowIndex[cell.dow], cell.total],
+    }));
+  }
+  if (sub) {
+    const parts = [];
+    if (hm.peak && hm.peak.total)
+      parts.push(anKey("heatmapPeak", "Peak: {weekday} {hour}:00 — {n} message(s)")
+        .replace("{weekday}", anWeekdayName(hm.peak.dow))
+        .replace("{hour}", toDigits(String(hm.peak.hour)))
+        .replace("{n}", anNum(hm.peak.total)));
+    if (hm.days_in_scope)
+      parts.push(anKey("heatmapDenominators",
+        "Averages: per weekday ÷ calendar days carrying that weekday, per hour ÷ {days} distinct day(s) with messages.")
+        .replace("{days}", anNum(hm.days_in_scope)));
+    const excluded = [];
+    if (hm.undated) excluded.push(anKey("heatmapUndated", "{n} undated")
+      .replace("{n}", anNum(hm.undated)));
+    if (hm.drafts) excluded.push(anKey("heatmapDrafts", "{n} draft(s)")
+      .replace("{n}", anNum(hm.drafts)));
+    if (excluded.length)
+      parts.push(anKey("heatmapExcluded", "Not in any cell: {items}.")
+        .replace("{items}", excluded.join(" · ")));
+    const inCells = cells.reduce((s, c) => s + (c.total || 0), 0);
+    parts.push(anKey("heatmapReconciled",
+      "Cell total: {n} — the dated, non-draft messages of the scope.")
+      .replace("{n}", anNum(inCells)));
+    sub.textContent = parts.join(" • ");
+  }
+  if (!data.length) { anEmptyChart("chartHeatmap"); return; }
+  const pal = anPalette();
+  const hourCats = [];
+  for (let h = 0; h < 24; h++) hourCats.push(toDigits(String(h)).padStart(2, "0"));
+  chart.setOption({
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const c = params.data;
+        if (!c || c.dow == null) return "";
+        return "<b>" + esc(anWeekdayName(c.dow)) + " " +
+          toDigits(String(c.hour)).padStart(2, "0") + ":00</b><br>" +
+          esc(anKey("incoming", "Incoming")) + ": " + anNum(c.incoming || 0) + "<br>" +
+          esc(anKey("outgoing", "Outgoing")) + ": " + anNum(c.outgoing || 0) + "<br>" +
+          "<b>" + esc(anKey("total", "Total")) + ": " + anNum(c.total || 0) + "</b>";
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 64, top: 18, bottom: 8, containLabel: true },
+    xAxis: { type: "category", data: hourCats, splitArea: { show: true },
+      axisLabel: Object.assign({}, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "category", data: order.map((dow) => anWeekdayName(dow)),
+      axisLabel: Object.assign({ color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    visualMap: { min: 0, max: maxTotal, calculable: false, orient: "vertical",
+      right: 4, top: "middle", itemWidth: 12, itemHeight: 170,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 10.5 },
+      inRange: { color: [pal.border, pal.primary] } },
+    series: [{
+      type: "heatmap", data: data,
+      label: { show: false },
+      emphasis: { itemStyle: { borderColor: pal.text, borderWidth: 1 } },
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const c = params.data;
+    if (!c || c.dow == null || c.hour == null) return;
+    analyticsDrill({ local_dow: c.dow, local_hour: c.hour },
+      "drillHeatmapCell",
+      anWeekdayName(c.dow) + " " + toDigits(String(c.hour)).padStart(2, "0") + ":00");
+  });
+}
+
+// Weekday pattern: stacked incoming/outgoing per weekday, with the average
+// over the calendar days carrying that weekday (the denominator travels in
+// the tooltip so the average is never read as a raw count).
+function renderWeekdayPatternChart(p) {
+  const chart = anChart("chartWeekdayPattern");
+  if (!chart) return;
+  const hm = p.heatmap || {};
+  const order = anWeekdayOrder();
+  const hasData = (hm.weekday_total || []).some((v) => v > 0);
+  if (!hasData) { anEmptyChart("chartWeekdayPattern"); return; }
+  const pal = anPalette();
+  const days = hm.weekday_days || [0, 0, 0, 0, 0, 0, 0];
+  chart.setOption({
+    color: [pal.primary, pal.success],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const dow = order[params[0].dataIndex];
+        const total = (hm.weekday_total || [])[dow] || 0;
+        const lines = ['<div style="font-weight:700">' + esc(anWeekdayName(dow)) + "</div>"];
+        lines.push(esc(anKey("incoming", "Incoming")) + ": " + anNum((hm.weekday_incoming || [])[dow] || 0));
+        lines.push(esc(anKey("outgoing", "Outgoing")) + ": " + anNum((hm.weekday_outgoing || [])[dow] || 0));
+        lines.push("<b>" + esc(anKey("total", "Total")) + ": " + anNum(total) + "</b>");
+        lines.push('<span style="color:' + pal.muted + '">' +
+          esc(anKey("weekdayAverageTip", "Average per {days} calendar day(s) with this weekday: {avg}")
+            .replace("{days}", anNum(days[dow] || 0))
+            .replace("{avg}", anNum((hm.weekday_average || [])[dow] || 0))) + "</span>");
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 16, top: 8, bottom: 8, containLabel: true },
+    xAxis: { type: "category", data: order.map((dow) => anWeekdayName(dow)),
+      axisLabel: Object.assign({}, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+        { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    series: [
+      { name: anKey("incoming", "Incoming"), type: "bar", stack: "wd",
+        barMaxWidth: 46, itemStyle: { color: pal.primary },
+        data: order.map((dow) => (hm.weekday_incoming || [])[dow] || 0) },
+      { name: anKey("outgoing", "Outgoing"), type: "bar", stack: "wd",
+        barMaxWidth: 46, itemStyle: { color: pal.success },
+        data: order.map((dow) => (hm.weekday_outgoing || [])[dow] || 0) },
+    ],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const dow = order[params.dataIndex];
+    if (dow == null) return;
+    analyticsDrill({ local_dow: dow }, "drillWeekday", anWeekdayName(dow));
+  });
+}
+
+// Hour-of-day pattern over all weekdays, averaged over the distinct days
+// with messages (days_in_scope).
+function renderHourPatternChart(p) {
+  const chart = anChart("chartHourPattern");
+  if (!chart) return;
+  const hm = p.heatmap || {};
+  const totals = hm.hour_total || [];
+  if (!totals.some((v) => v > 0)) { anEmptyChart("chartHourPattern"); return; }
+  const pal = anPalette();
+  const days = hm.days_in_scope || 0;
+  const cats = [];
+  for (let h = 0; h < 24; h++) cats.push(toDigits(String(h)));
+  chart.setOption({
+    color: [pal.primary, pal.success],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const h = params[0].dataIndex;
+        const lines = ['<div style="font-weight:700">' +
+          toDigits(String(h)).padStart(2, "0") + ":00–" +
+          toDigits(String(h)).padStart(2, "0") + ":59</div>"];
+        lines.push(esc(anKey("incoming", "Incoming")) + ": " + anNum((hm.hour_incoming || [])[h] || 0));
+        lines.push(esc(anKey("outgoing", "Outgoing")) + ": " + anNum((hm.hour_outgoing || [])[h] || 0));
+        lines.push("<b>" + esc(anKey("total", "Total")) + ": " + anNum(totals[h] || 0) + "</b>");
+        lines.push('<span style="color:' + pal.muted + '">' +
+          esc(anKey("hourAverageTip", "Average per {days} day(s) with messages: {avg}")
+            .replace("{days}", anNum(days))
+            .replace("{avg}", anNum((hm.hour_average || [])[h] || 0))) + "</span>");
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 16, top: 8, bottom: 8, containLabel: true },
+    xAxis: { type: "category", data: cats,
+      axisLabel: Object.assign({}, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+        { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    series: [
+      { name: anKey("incoming", "Incoming"), type: "bar", stack: "hr",
+        barMaxWidth: 20, itemStyle: { color: pal.primary },
+        data: (hm.hour_incoming || []).slice() },
+      { name: anKey("outgoing", "Outgoing"), type: "bar", stack: "hr",
+        barMaxWidth: 20, itemStyle: { color: pal.success },
+        data: (hm.hour_outgoing || []).slice() },
+    ],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    analyticsDrill({ local_hour: params.dataIndex },
+      "drillHour", toDigits(String(params.dataIndex)).padStart(2, "0") + ":00");
+  });
+}
+
+/* ----------------------------------------------------- communication network */
+
+function renderNetworkChart(p) {
+  const chart = anChart("chartNetwork");
+  const sub = $("anNetworkSub");
+  const net = p.network || {};
+  const nodes = net.nodes || [], edges = net.edges || [];
+  if (!chart) { if (sub) sub.textContent = ""; return; }
+  const totals = net.totals || {}, shown = net.shown || {};
+  if (sub) {
+    const parts = [anKey("networkShown",
+      "Showing {sc} of {tc} correspondents and {sd} of {td} domains; the display limit bounds the graph only — the totals count the whole scope.")
+      .replace("{sc}", anNum(shown.correspondents || 0))
+      .replace("{tc}", anNum(totals.correspondents || 0))
+      .replace("{sd}", anNum(shown.domains || 0))
+      .replace("{td}", anNum(totals.domains || 0))];
+    parts.push(anKey("networkNote",
+      "Edges run only between the account and an observed correspondent or domain — never between two external participants, whose direct correspondence this archive cannot observe. A domain is a classification hint, not a verified organization."));
+    sub.textContent = parts.join(" • ");
+  }
+  if (!nodes.length) { anEmptyChart("chartNetwork"); return; }
+  const pal = anPalette();
+  const typeNames = {
+    account: anKey("nodeAccount", "This account"),
+    correspondent: anKey("nodeCorrespondent", "Correspondent"),
+    domain: anKey("nodeDomain", "Domain"),
+  };
+  const categories = [
+    { name: typeNames.account }, { name: typeNames.correspondent },
+    { name: typeNames.domain },
+  ];
+  const catOf = { account: 0, correspondent: 1, domain: 2 };
+  const maxMsg = Math.max(1, ...nodes.map((n) => n.messages || 0));
+  const maxEdge = Math.max(1, ...edges.map((e) => e.total || 0));
+  const sizeOf = (n) => n.type === "account" ? 42
+    : Math.round(14 + 24 * Math.sqrt((n.messages || 0) / maxMsg));
+  chart.setOption({
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    legend: { data: categories.map((c) => c.name), top: 0, right: 6,
+      itemWidth: 11, itemHeight: 11,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        if (params.dataType === "edge") {
+          const e = params.data;
+          return "<b>" + esc(anKey("networkEdge", "Correspondence")) + "</b><br>" +
+            esc(anKey("messagesCol", "Messages")) + ": " + anNum(e.total || 0) +
+            " (" + esc(anKey("incoming", "Incoming")) + " " + anNum(e.incoming || 0) +
+            " • " + esc(anKey("outgoing", "Outgoing")) + " " + anNum(e.outgoing || 0) + ")<br>" +
+            (e.first_date ? esc(anKey("networkFirst", "First")) + ": " + esc(anDate(e.first_date)) : "") +
+            (e.last_date ? "<br>" + esc(anKey("networkLatest", "Latest")) + ": " + esc(anDate(e.last_date)) : "");
+        }
+        const n = params.data;
+        const lines = ["<b>" + esc(n.label || n.id) + "</b>",
+          typeNames[n.type] || n.type,
+          esc(anKey("messagesCol", "Messages")) + ": " + anNum(n.messages || 0)];
+        if (n.contacts != null)
+          lines.push(esc(anKey("domainContacts", "unique contacts")) + ": " + anNum(n.contacts));
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    series: [{
+      type: "graph", layout: "force", roam: true, draggable: true,
+      categories: categories,
+      label: { show: true, position: "right", color: pal.text,
+        fontFamily: AN_FONT, fontSize: 11,
+        formatter: (p) => p.data.label || p.data.id },
+      lineStyle: { color: pal.muted, opacity: 0.5, curveness: 0.12 },
+      emphasis: { focus: "adjacency",
+        lineStyle: { width: 3, opacity: 0.9 } },
+      force: { repulsion: 150, edgeLength: [70, 170], gravity: 0.08,
+        layoutAnimation: false },
+      data: nodes.map((n) => ({
+        id: n.id, name: n.label || n.id, category: catOf[n.type] || 1,
+        symbolSize: sizeOf(n), value: n.messages || 0,
+        itemStyle: { color: n.type === "account" ? pal.warning
+          : n.type === "domain" ? pal.success : pal.primary },
+        _node: n,
+      })),
+      edges: edges.map((e) => ({
+        source: e.source, target: e.target,
+        value: e.total || 0,
+        lineStyle: { width: Math.max(1, Math.round(1 + 6 * (e.total / maxEdge))) },
+        _edge: e,
+      })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    if (params.dataType === "edge") {
+      // Every edge runs between the account and exactly one observed
+      // correspondent or domain, so the edge's message set is that
+      // endpoint's set: the edge drills into the same exact list as the
+      // node it points at.
+      const e = params.data && params.data._edge;
+      const target = (e && e.target) || "";
+      if (target.indexOf("__domain__") === 0) {
+        const domain = target.replace("__domain__", "");
+        analyticsDrill({ participant_domain: domain },
+                       "drillDomain", domain);
+      } else if (target) {
+        analyticsDrill({ contact_email: target },
+                       "drillCorrespondent", target);
+      }
+      return;
+    }
+    if (params.dataType !== "node") return;
+    const n = params.data && params.data._node;
+    if (!n) return;
+    if (n.type === "correspondent")
+      analyticsDrill({ contact_email: n.id }, "drillCorrespondent", n.label || n.id);
+    else if (n.type === "domain")
+      analyticsDrill({ participant_domain: n.label || n.id.replace("__domain__", "") },
+        "drillDomain", n.label || n.id);
+  });
+}
+
+/* ------------------------------------------------------------ attachments */
+
+function renderAttachmentsDetail(p) {
+  const att = p.attachments_detail || {};
+  renderAttachmentKpis(att);
+  renderAttTypesChart(att);
+  renderAttExtensionsChart(att);
+  renderAttTrendChart(att);
+  renderAttByCorrespondentChart(att);
+  renderAttByDomainChart(att);
+  renderAttLargestTable(att);
+}
+
+function clearAttachmentsDetail() {
+  anEmptyChart("chartAttTypes");
+  anEmptyChart("chartAttExtensions");
+  anEmptyChart("chartAttTrend");
+  anEmptyChart("chartAttByCorrespondent");
+  anEmptyChart("chartAttByDomain");
+  const box = $("anAttLargest");
+  if (box) box.innerHTML = "";
+  const kpis = $("anAttKpis");
+  if (kpis) kpis.innerHTML = "";
+}
+
+function renderAttachmentKpis(att) {
+  const an = anState();
+  const ov = att.overview || {};
+  const pv = att.physical_volume || null;
+  const ak = anKey;
+  const cards = [
+    { label: ak("attRecords", "Attachment records"), value: ov.records,
+      sub: ak("attRecordsSub", "One row per attachment of a scoped message"),
+      drill: { has_attachment: true }, drillKey: "drillAttachments" },
+    { label: ak("attMessages", "Messages with attachments"),
+      value: ov.messages_with_attachments,
+      drill: { has_attachment: true }, drillKey: "drillAttachments" },
+    { label: ak("attUniqueFiles", "Unique physical files"),
+      value: ov.unique_physical_files,
+      sub: ak("attUniqueFilesSub", "Shared payload paths counted once"),
+      drill: { has_attachment: true }, drillKey: "drillAttachments" },
+    { label: ak("attKnownVolume", "Known metadata volume"),
+      value: anBytes(ov.known_metadata_bytes || 0),
+      sub: ak("attKnownVolumeSub", "Declared sizes; unknown sizes counted apart, never as zero") },
+    { label: ak("attPayloadVolume", "Available payload volume"),
+      value: pv ? anBytes(pv.available_bytes || 0) : "—",
+      sub: pv ? ak("attPayloadSub", "{f} file(s) present · {m} recorded file(s) missing")
+        .replace("{f}", anNum(pv.available_files || 0))
+        .replace("{m}", anNum(pv.missing_files || 0))
+        : ak("attPayloadUnknown", "Archive root not available"),
+      hint: ak("attPayloadHint", "Metadata volume and downloaded payload volume are distinct figures; existence checks only, no content is read.") },
+    { label: ak("attNotDownloaded", "Intentionally not downloaded"),
+      value: ov.not_downloaded_records,
+      sub: ak("attNotDownloadedSub", "Bodies first, attachments on demand") },
+    { label: ak("attUnknownSize", "Unknown sizes"),
+      value: ov.unknown_size_records,
+      sub: ak("attUnknownSizeSub", "NULL or non-positive declared size") },
+  ];
+  an.attCardDrills = {};
+  let html = "";
+  cards.forEach((c, i) => {
+    const clickable = c.drill && typeof c.value === "number" && c.value > 0;
+    if (clickable) {
+      const did = "anAttCard" + i;
+      an.attCardDrills[did] = { extra: c.drill, labelKey: c.drillKey };
+      html += '<div class="an-kpi clickable" data-did="' + did + '" title="' +
+        esc(anKey("drillHint", "Open these messages in the archive")) + '">';
+    } else {
+      html += '<div class="an-kpi">';
+    }
+    html += '<div class="an-kpi-label">' + esc(c.label) + "</div>" +
+      '<div class="an-kpi-value">' +
+      (typeof c.value === "number" ? esc(anNum(c.value)) : esc(c.value)) +
+      "</div>" +
+      (c.sub ? '<div class="an-kpi-sub">' + esc(c.sub) + "</div>" : "") +
+      (c.hint ? '<div class="an-kpi-hint">' + esc(c.hint) + "</div>" : "") +
+      "</div>";
+  });
+  $("anAttKpis").innerHTML = html;
+}
+
+// Attachment types: horizontal bars of the logical records per MIME type.
+function renderAttTypesChart(att) {
+  const chart = anChart("chartAttTypes");
+  if (!chart) return;
+  const rows = (att.types || []).slice().reverse();
+  if (!rows.length) { anEmptyChart("chartAttTypes"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  chart.setOption({
+    color: [pal.primary],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const d = params.data;
+        return "<b>" + esc(d.mime_type) + "</b><br>" +
+          esc(anKey("attRecords", "Attachment records")) + ": " + anNum(d.records) + "<br>" +
+          esc(anKey("attUniqueFiles", "Unique physical files")) + ": " + anNum(d.unique_files || 0) + "<br>" +
+          esc(anKey("attKnownVolume", "Known metadata volume")) + ": " + anBytes(d.known_bytes || 0);
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => r.mime_type),
+      axisLabel: Object.assign({ width: 170, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22, itemStyle: { color: pal.primary, borderRadius: 3 },
+      data: rows.map((r) => Object.assign({}, r, { value: r.records })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const d = params.data;
+    if (!d || !d.mime_type) return;
+    analyticsDrill({ attachment_mime: d.mime_type }, "drillAttType", d.mime_type);
+  });
+}
+
+// File extensions: a treemap of the logical records (area = records, tooltip
+// carries the known metadata volume as well).
+function renderAttExtensionsChart(att) {
+  const chart = anChart("chartAttExtensions");
+  if (!chart) return;
+  const rows = att.extensions || [];
+  if (!rows.length) { anEmptyChart("chartAttExtensions"); return; }
+  const pal = anPalette();
+  const total = Math.max(1, rows.reduce((s, r) => s + (r.records || 0), 0));
+  const palette = [pal.primary, pal.success, pal.warning, pal.border];
+  chart.setOption({
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const d = params.data;
+        return "<b>." + esc(d.extension || "—") + "</b><br>" +
+          esc(anKey("attRecords", "Attachment records")) + ": " + anNum(d.records) +
+          " (" + anPercent(100 * (d.records || 0) / total) + ")<br>" +
+          esc(anKey("attUniqueFiles", "Unique physical files")) + ": " + anNum(d.unique_files || 0) + "<br>" +
+          esc(anKey("attKnownVolume", "Known metadata volume")) + ": " + anBytes(d.known_bytes || 0);
+      } }, anTooltip(pal)),
+    series: [{
+      type: "treemap", roam: false, nodeClick: false,
+      breadcrumb: { show: false },
+      label: { show: true, color: pal.surface, fontFamily: AN_FONT, fontSize: 11.5,
+        formatter: (p) => "." + (p.data.extension || "—") },
+      upperLabel: { show: false },
+      itemStyle: { borderColor: pal.surface, borderWidth: 2, gapWidth: 2 },
+      data: rows.map((r, i) => ({
+        extension: r.extension, records: r.records, unique_files: r.unique_files,
+        known_bytes: r.known_bytes,
+        value: r.records || 0,
+        itemStyle: { color: palette[i % palette.length] },
+      })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const d = params.data;
+    if (!d || !d.extension) return;
+    analyticsDrill({ attachment_ext: d.extension }, "drillAttExt", "." + d.extension);
+  });
+}
+
+// Monthly attachment volume: records as bars, known metadata volume as a
+// line over the same local-month buckets as the timeline.
+function renderAttTrendChart(att) {
+  const chart = anChart("chartAttTrend");
+  if (!chart) return;
+  const rows = att.trend || [];
+  if (!rows.length) { anEmptyChart("chartAttTrend"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  chart.setOption({
+    color: [pal.primary, pal.success],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const r = rows[params[0].dataIndex];
+        if (!r) return "";
+        return '<div style="font-weight:700">' + esc(bucketLabel(r.bucket, "month")) +
+          "</div>" + esc(anKey("attRecords", "Attachment records")) + ": " +
+          anNum(r.records) + "<br>" +
+          esc(anKey("attKnownVolume", "Known metadata volume")) + ": " +
+          anBytes(r.known_bytes || 0);
+      } }, anTooltip(pal)),
+    legend: { data: [anKey("attRecords", "Attachment records"),
+        anKey("attKnownVolume", "Known metadata volume")],
+      top: 0, right: 6, itemWidth: 11, itemHeight: 11,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    grid: { left: 12, right: 16, top: 30, bottom: 14, containLabel: true },
+    xAxis: { type: "category",
+      data: rows.map((r) => bucketLabel(r.bucket, "month")),
+      axisLabel: Object.assign({ hideOverlap: true }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: [
+      { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+          { formatter: anAxisNum }),
+        splitLine: { lineStyle: { color: pal.border } } },
+      { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+          { formatter: (v) => anBytes(v) }),
+        splitLine: { show: false } },
+    ],
+    series: [
+      { name: anKey("attRecords", "Attachment records"), type: "bar",
+        barMaxWidth: 34, itemStyle: { color: pal.primary },
+        data: rows.map((r) => r.records) },
+      { name: anKey("attKnownVolume", "Known metadata volume"), type: "line",
+        smooth: false, symbol: "circle", symbolSize: 5,
+        lineStyle: { color: pal.success }, itemStyle: { color: pal.success },
+        yAxisIndex: 1, data: rows.map((r) => r.known_bytes || 0) },
+    ],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const r = rows[params.dataIndex];
+    if (!r) return;
+    const fromTo = bucketRange(r.bucket, "month");
+    analyticsDrill({ date_from: fromTo[0], date_to: fromTo[1] },
+      "drillAttTrend", bucketLabel(r.bucket, "month"));
+  });
+}
+
+function renderAttByCorrespondentChart(att) {
+  const chart = anChart("chartAttByCorrespondent");
+  if (!chart) return;
+  const rows = (att.by_correspondent || []).slice().reverse();
+  if (!rows.length) { anEmptyChart("chartAttByCorrespondent"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  chart.setOption({
+    color: [pal.primary],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const d = params.data;
+        return "<b>" + esc(d.addr) + "</b><br>" +
+          esc(anKey("attRecords", "Attachment records")) + ": " + anNum(d.records) + "<br>" +
+          esc(anKey("attUniqueFiles", "Unique physical files")) + ": " + anNum(d.unique_files || 0) + "<br>" +
+          esc(anKey("attKnownVolume", "Known metadata volume")) + ": " + anBytes(d.known_bytes || 0);
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => r.addr),
+      axisLabel: Object.assign({ width: 170, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22, itemStyle: { color: pal.primary, borderRadius: 3 },
+      data: rows.map((r) => Object.assign({}, r, { value: r.records })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const d = params.data;
+    if (!d || !d.addr) return;
+    analyticsDrill({ contact_email: d.addr }, "drillCorrespondent", d.addr);
+  });
+}
+
+function renderAttByDomainChart(att) {
+  const chart = anChart("chartAttByDomain");
+  if (!chart) return;
+  const rows = (att.by_domain || []).slice().reverse();
+  if (!rows.length) { anEmptyChart("chartAttByDomain"); return; }
+  const pal = anPalette();
+  const fa = state.lang === "fa";
+  chart.setOption({
+    color: [pal.success],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) => {
+        const d = params.data;
+        return "<b>" + esc(d.domain) + "</b><br>" +
+          esc(anKey("attRecords", "Attachment records")) + ": " + anNum(d.records) + "<br>" +
+          esc(anKey("attUniqueFiles", "Unique physical files")) + ": " + anNum(d.unique_files || 0) + "<br>" +
+          esc(anKey("attKnownVolume", "Known metadata volume")) + ": " + anBytes(d.known_bytes || 0);
+      } }, anTooltip(pal)),
+    grid: { left: 8, right: 24, top: 6, bottom: 6, containLabel: true },
+    xAxis: { type: "value", inverse: fa, axisLabel: Object.assign({},
+        anAxisLabel(pal), { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    yAxis: { type: "category", position: fa ? "right" : "left",
+      data: rows.map((r) => r.domain),
+      axisLabel: Object.assign({ width: 170, overflow: "truncate", ellipsis: "…",
+        color: pal.text }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    series: [{
+      type: "bar", barMaxWidth: 22, itemStyle: { color: pal.success, borderRadius: 3 },
+      data: rows.map((r) => Object.assign({}, r, { value: r.records })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const d = params.data;
+    if (!d || !d.domain) return;
+    analyticsDrill({ participant_domain: d.domain }, "drillDomain", d.domain);
+  });
+}
+
+// Largest attachments table: one row per distinct physical file (or per
+// undownloaded record); a row opens the message carrying it.
+function renderAttLargestTable(att) {
+  const box = $("anAttLargest");
+  if (!box) return;
+  const rows = att.largest || [];
+  if (!rows.length) {
+    box.innerHTML = '<div class="an-chart-empty">' +
+      esc(anKey("attNoLargest", "No attachment records in this scope")) + "</div>";
+    return;
+  }
+  const an = anState();
+  an.attRowDrills = {};
+  const head = ["attColFile", "attColSize", "attColType", "attColDate", "attColSubject"];
+  let html = '<table class="an-table"><thead><tr>' +
+    head.map((k) => "<th>" + esc(anKey(k, k)) + "</th>").join("") + "</tr></thead><tbody>";
+  rows.forEach((r, i) => {
+    const did = "anAttRow" + i;
+    an.attRowDrills[did] = r.message_id;
+    html += '<tr data-did="' + did + '">' +
+      "<td>" + esc(r.filename || anKey("attNoFilename", "(no filename)")) + "</td>" +
+      '<td class="num">' + esc(r.size == null ? "—" : anBytes(r.size)) + "</td>" +
+      "<td>" + esc(r.mime_type || "—") + "</td>" +
+      "<td>" + esc(anDate(r.local_date)) + "</td>" +
+      "<td>" + esc(truncateSubject(r.subject)) + "</td></tr>";
+  });
+  box.innerHTML = html + "</tbody></table>";
+}
+
 /* ---------------------------------------------------------------- drill-down */
 
 // Navigate the archive to the exact message set behind one analytics figure.
@@ -5012,6 +6099,26 @@ function bindAnalytics() {
     if (!card) return;
     const drill = anState().cardDrills[card.getAttribute("data-did")];
     if (drill) analyticsDrill(drill.extra, drill.labelKey, drill.labelParam || "");
+  });
+  $("anThreadsRun").addEventListener("click", () => startThreadsExtraction());
+  $("anThreadsCancel").addEventListener("click", () => cancelThreadsExtraction());
+  // Section tabs: switch the workspace; the section's data loads on demand.
+  document.querySelectorAll("[data-an-tab]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      setAnalyticsSection(btn.getAttribute("data-an-tab")));
+  });
+  $("anNetworkLimit").addEventListener("change", () => loadAnalytics());
+  $("anAttKpis").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-did]");
+    if (!card) return;
+    const drill = anState().attCardDrills[card.getAttribute("data-did")];
+    if (drill) analyticsDrill(drill.extra, drill.labelKey, drill.labelParam || "");
+  });
+  $("anAttLargest").addEventListener("click", (e) => {
+    const row = e.target.closest("tr[data-did]");
+    if (!row) return;
+    const id = anState().attRowDrills[row.getAttribute("data-did")];
+    if (id) analyticsDrill({ message_ids: [id] }, "drillAttMessage");
   });
 }
 
