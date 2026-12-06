@@ -8,7 +8,7 @@ search and export your email — **completely offline**.
 **Language:** [English](README.md) · [فارسی (Persian)](README.fa.md)
 
 - **Developer:** Titanium — https://github.com/TahaSarhangi
-- **Version:** 1.4.4
+- **Version:** 1.5.0
 - **License:** MIT (see [LICENSE](LICENSE))
 
 ## Why MailDaan
@@ -83,13 +83,57 @@ archive never needs one.
   filtered scope, with Persian Jalali dates and a right-to-left layout in the
   Persian report. Reports are never generated automatically — only when you
   ask for one.
+- **Interactive analytics dashboard** — a dedicated Analytics workspace turns
+  the same archive into five explorations: an **Overview** of volumes and
+  correspondents, **Activity &amp; Time** patterns (hourly, weekday and monthly
+  rhythms), the **Communication network** (who corresponds with whom), **Conversations
+  &amp; response** times (needs one resumable read of the archived conversation
+  threading headers), and **Attachments** statistics. Every view shares one
+  filter scope (date range, folders, direction, sender/recipient, domain,
+  keyword), renders charts you can save as PNG images, and can be exported as
+  a formatted Excel workbook. Every figure is computed locally from your own
+  archive.
+- **Local organization tools** — arrange the messages you already have: color
+  **tags**, **stars**, per-message private **notes**, named **collections**, and
+  **saved searches** that re-run a complete filter set in one click. All of it
+  is stored in your local archive only.
+- **Archive Health** — read-only diagnostics of the archive itself: overview
+  counts and sizes, file availability, a reference-hash integrity check of the
+  stored `.eml` files, synchronization health, a findings list with an optional
+  Excel report. Nothing is ever modified — the workspace only inspects.
+- **Email Security Inspector** — an offline, read-only inspection of one
+  archived message: its unfolded and decoded headers, the recorded
+  authentication results (**SPF**, **DKIM**, **DMARC** as the receiving server
+  reported them), the transport path, a comparison of the sender headers
+  (display name against the envelope), the links found in the bodies (as plain
+  text, never clickable), the attachment files, and a reference-hash integrity
+  check of the stored `.eml`. The result can be exported as an Excel report.
+  The inspector analyzes what the message itself says — it does **not** connect
+  to the internet and does **not** detect malware.
+- **Contacts &amp; Organizations** — a directory of everyone you correspond with,
+  with per-contact profiles (volumes, response behavior, tags, notes), and a
+  hand-maintained directory of **organizations** built from their own domains
+  and explicitly associated contact addresses. A shared public email provider
+  (Gmail and the like) never expands an organization to that provider's other
+  users — only the addresses you explicitly associate are members.
+- **Topic &amp; Market Insights** — define your own **topics** (keyword sets with
+  ANY/ALL matching over subjects and bodies, included and excluded keywords),
+  then read exact per-topic statistics: message counts, timelines, direction,
+  top contacts, top domains and the explicitly associated organizations, with
+  an exact drill-down into the matching messages. A one-time, resumable
+  **term-index** build (clearly stated when pending) then powers **Word &amp;
+  Phrase Frequency** rankings that drill into the exact messages carrying each
+  term, and a **Compare** view of the overlap between two or more topics. Topic
+  statistics and term rankings can be exported as an Excel workbook.
 - **Optional application password** — protect entry into MailDaan with a password stored
   as an **Argon2id hash** (never in plaintext). This is an application-level access lock
   only — it does **not** encrypt the archive, and there is deliberately no password-reset
   bypass.
 - **Private by design** — your archive lives in `%LOCALAPPDATA%\MailDaan`, never inside the
   application folder. Your IMAP password is kept in memory **only** for the active
-  synchronization and is never written to disk.
+  synchronization and is never written to disk. Every analysis, report and
+  inspection runs locally on your own machine; nothing about your email ever
+  leaves it.
 
 ## Windows compatibility
 
@@ -106,11 +150,11 @@ archive never needs one.
 
 ## Two installers: Standard and Full Offline
 
-MailDaan 1.4.4 ships as **two variants of the same installer**, both signed by the
+MailDaan 1.5.0 ships as **two variants of the same installer**, both signed by the
 same App ID and installing to the same location, so both are interchangeable updates
 of each other:
 
-### Standard installer (recommended) — `MailDaan-Setup-1.4.4.exe`
+### Standard installer (recommended) — `MailDaan-Setup-1.5.0.exe`
 
 - About **17 MB** — the application itself, plus the tiny official Microsoft Edge
   WebView2 Evergreen Bootstrapper (~2 MB) embedded for the one-time runtime install.
@@ -122,10 +166,10 @@ of each other:
   from Microsoft. If you have no internet connection at all, it says so clearly,
   changes nothing, and points you to the Full Offline Installer below.
 
-### Full Offline Installer — `MailDaan-Setup-1.4.4-offline.zip`
+### Full Offline Installer — `MailDaan-Setup-1.5.0-offline.zip`
 
-- A ZIP archive (~296 MB) containing `MailDaan-Setup-1.4.4-offline.exe`, its
-  `MailDaan-Setup-1.4.4-offline.exe.sha256` checksum and `OFFLINE-INSTALL.txt`
+- A ZIP archive (~296 MB) containing `MailDaan-Setup-1.5.0-offline.exe`, its
+  `MailDaan-Setup-1.5.0-offline.exe.sha256` checksum and `OFFLINE-INSTALL.txt`
   with short instructions.
 - For machines with **no internet connection or a restricted network**: it embeds
   the official Microsoft Edge WebView2 Evergreen Standalone Installer (~280 MB),
@@ -150,11 +194,11 @@ These screens were captured in a live environment.
 
 ## Download and install
 
-1. Download **`MailDaan-Setup-1.4.4.exe`** (Standard, recommended) from the
+1. Download **`MailDaan-Setup-1.5.0.exe`** (Standard, recommended) from the
    [Releases](https://github.com/TahaSarhangi/maildaan/releases) page — or, for a machine
-   with no internet connection, **`MailDaan-Setup-1.4.4-offline.zip`** (Full Offline
+   with no internet connection, **`MailDaan-Setup-1.5.0-offline.zip`** (Full Offline
    Installer) and unpack it. Verify the download anytime against the published
-   `MailDaan-Setup-1.4.4.exe.sha256` checksum file (the offline archive carries its own
+   `MailDaan-Setup-1.5.0.exe.sha256` checksum file (the offline archive carries its own
    checksum inside).
 2. Run it. On a machine where the Microsoft Edge WebView2 Evergreen Runtime is not yet
    installed, setup installs it for you: the Standard variant downloads it from Microsoft
@@ -181,9 +225,69 @@ uninstallations.
    original `.eml` file.
 5. **Search** — type a name, subject or any text. Persian/English keyboard-layout mistakes
    and most typos are still found, with *"Did you mean …?"* suggestions.
-6. **Create an Excel report** (optional) — open the report dialog, pick the purpose and
+6. **Explore the archive** (optional) — the sidebar workspaces all work offline on what
+   you have already archived: **Analytics** volumes and conversation patterns,
+   **Contacts &amp; Organizations** directories and profiles, **Topic &amp; Market Insights**
+   with your own topic definitions and word/phrase rankings, and **Archive Health**
+   diagnostics. From an open message, the toolbar also opens the **Email Security
+   Inspector** for an offline inspection of that one message.
+7. **Organize** (optional) — tag, star or note any message, group messages into
+   collections, and save a filter set as a saved search that re-runs in one click.
+8. **Create an Excel report** (optional) — open the report dialog, pick the purpose and
    scope (dates, folders, direction, drafts, keyword) and the sheets you want, and
    generate a formatted bilingual workbook with summaries, charts and statistics.
+
+## What's new in 1.5.0
+
+MailDaan 1.5.0 grows from an offline archive into a complete offline analysis
+workstation — six new workspaces, all of them running locally on the archive you
+already have:
+
+- **Interactive email analytics dashboard** — a new **Analytics** workspace with five
+  explorations sharing one filter scope (date range, folders, direction,
+  sender/recipient, domain, keyword): **Overview** (volumes, correspondents, an
+  activity timeline with a selectable bucket size), **Activity &amp; Time** (hourly,
+  weekday and monthly rhythms, with a period comparison), the **Communication
+  network** of who corresponds with whom, **Conversations &amp; response** times, and
+  **Attachments** statistics. Charts can be saved as PNG images and every view can be
+  exported as a formatted Excel workbook. The conversation figures need one
+  resumable read of the archived threading headers — the workspace says so openly
+  while it is pending, and an interrupted read continues exactly where it stopped.
+- **Local email organization tools** — color **tags**, **stars**, per-message private
+  **notes**, named **collections** and **saved searches** for the whole archive.
+- **Archive Health** — read-only diagnostics of the archive itself: overview counts
+  and sizes, file availability, reference-hash integrity verification of the stored
+  `.eml` files, synchronization health and a detailed findings list, with an
+  optional Excel report. The workspace inspects — it never modifies anything.
+- **Email Security Inspector** — an offline inspection of a single archived message:
+  unfolded and decoded headers, the recorded **SPF**, **DKIM** and **DMARC** results
+  exactly as the receiving server recorded them, the transport path, a comparison of
+  the sender headers, the links found in the bodies shown as plain text (never
+  clickable), the attachments, and an integrity check of the stored `.eml` against
+  its reference hash — exportable as an Excel report. The inspector is an offline
+  reading aid; it does **not** connect to the internet and does **not** detect
+  malware.
+- **Contacts &amp; Organization intelligence** — a contacts directory with per-contact
+  profiles (volumes, response behavior, tags, notes, first/last contact), plus a
+  hand-maintained directory of **organizations** built from their own domains and
+  explicitly associated addresses. A shared public provider (Gmail and the like)
+  never expands an organization to that provider's unrelated users: only the
+  addresses you explicitly associate are members through it.
+- **Topic &amp; Market Insights** — define your own **topics** with keyword sets
+  (ANY/ALL matching over subject and body, included and excluded keywords) and read
+  exact per-topic statistics (counts, timeline, direction, top contacts, top
+  domains, the associated organization) with exact drill-downs into the matching
+  messages. A one-time, resumable **term index** powers the **Word &amp; Phrase
+  Frequency** rankings and a **Compare** view of the exact overlap between topics;
+  both are exportable as an Excel workbook. The workspace always states honestly
+  when the index does not yet cover the whole archive, so a figure is never shown
+  as complete when it is not.
+
+Everything in 1.5.0 is additive: your messages, `.eml` files, attachments, accounts,
+sync checkpoints and settings carry over untouched, and browsing, searching and
+exporting stay completely offline. The installer architecture is unchanged from
+1.4.4 — the small Standard installer, the Full Offline variant, and the built-in
+update manager all work exactly as before.
 
 ## What's new in 1.4.4
 

@@ -508,6 +508,16 @@ class ArchiveDB:
             self.conn.create_function("an_local", 1, _sql_local_stamp)
             self.conn.create_function("an_ext", 1, _sql_ext)
             with self._lock:
+                # Additive column migration for archives created before this
+                # schema revision. SCHEMA below creates the thread-linkage and
+                # topic indexes (idx_messages_msgid_link and friends) on the
+                # columns it declares for a NEW database, so on an archive
+                # built by an earlier MailDaan those columns must be added
+                # BEFORE executescript(SCHEMA) runs, or the index creation
+                # fails with "no such column" and the archive cannot be
+                # opened at all. Every step is a guarded ALTER TABLE ADD
+                # COLUMN: nothing is ever dropped or rewritten.
+                self._ensure_message_columns()
                 self.conn.executescript(SCHEMA)
                 self.conn.commit()
                 # In-place upgrade of archives built before this fix: the
@@ -530,6 +540,58 @@ class ArchiveDB:
                     self.conn.commit()
             self._fts_ok = self._setup_search_index()
 
+    def _ensure_message_columns(self):
+        """Additive column migration for the messages table.
+
+        Adds every column a newer MailDaan declares but an older archive
+        lacks. Each step is a guarded ALTER TABLE ADD COLUMN; nothing is ever
+        dropped or rewritten, and existing rows keep their values (the new
+        columns stay NULL or take their declared DEFAULT). Called from
+        __init__ BEFORE executescript(SCHEMA), because SCHEMA creates indexes
+        on these columns and would fail on an archive built before they
+        existed. Idempotent: on a current (or freshly created) archive every
+        guard finds nothing to do.
+        """
+        tables = {row["name"] for row in
+                  self.conn.execute(
+                      "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "messages" not in tables:
+            # Fresh database: executescript(SCHEMA) creates the messages
+            # table with every current column at once. Nothing to add.
+            return
+        cols = {row["name"] for row in
+                self.conn.execute("PRAGMA table_info(messages)")}
+        if "search_all" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN search_all TEXT")
+        if "complete" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
+        # Additive thread-linkage columns (conversation analytics):
+        # NULL until processed, '' when processed without linkage.
+        # Existing archives are upgraded in place; the values for
+        # messages already stored are filled later by the resumable
+        # extractor of threads.py (never by a full rewrite here).
+        for column in ("msgid_norm", "in_reply_to", "ref_tail",
+                       "thread_root", "thread_status"):
+            if column not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+        if "thread_attempts" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN thread_attempts "
+                "INTEGER NOT NULL DEFAULT 0")
+        # Topic term-index lifecycle (topic insights): NULL while the
+        # message is still pending (never indexed); 'ok' once both
+        # the subject and the body carried text; 'subject_only' or
+        # 'body_only' when exactly one source did; 'empty' when the
+        # message has no textual evidence at all. Existing archives
+        # are upgraded in place; their rows stay pending and the
+        # resumable extractor of topics.py fills them on demand.
+        if "topic_index" not in cols:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN topic_index TEXT")
+
     def _setup_search_index(self) -> bool:
         """Additive 1.1.1 search migration: search_all column + FTS5 index.
 
@@ -539,38 +601,7 @@ class ArchiveDB:
         """
         with self._lock:
             try:
-                cols = {row["name"] for row in
-                        self.conn.execute("PRAGMA table_info(messages)")}
-                if "search_all" not in cols:
-                    self.conn.execute(
-                        "ALTER TABLE messages ADD COLUMN search_all TEXT")
-                if "complete" not in cols:
-                    self.conn.execute(
-                        "ALTER TABLE messages ADD COLUMN complete INTEGER NOT NULL DEFAULT 1")
-                # Additive thread-linkage columns (conversation analytics):
-                # NULL until processed, '' when processed without linkage.
-                # Existing archives are upgraded in place; the values for
-                # messages already stored are filled later by the resumable
-                # extractor of threads.py (never by a full rewrite here).
-                for column in ("msgid_norm", "in_reply_to", "ref_tail",
-                               "thread_root", "thread_status"):
-                    if column not in cols:
-                        self.conn.execute(
-                            f"ALTER TABLE messages ADD COLUMN {column} TEXT")
-                if "thread_attempts" not in cols:
-                    self.conn.execute(
-                        "ALTER TABLE messages ADD COLUMN thread_attempts "
-                        "INTEGER NOT NULL DEFAULT 0")
-                # Topic term-index lifecycle (topic insights): NULL while the
-                # message is still pending (never indexed); 'ok' once both
-                # the subject and the body carried text; 'subject_only' or
-                # 'body_only' when exactly one source did; 'empty' when the
-                # message has no textual evidence at all. Existing archives
-                # are upgraded in place; their rows stay pending and the
-                # resumable extractor of topics.py fills them on demand.
-                if "topic_index" not in cols:
-                    self.conn.execute(
-                        "ALTER TABLE messages ADD COLUMN topic_index TEXT")
+                self._ensure_message_columns()
                 fts_ok = True
                 try:
                     self.conn.executescript(FTS_SQL)
