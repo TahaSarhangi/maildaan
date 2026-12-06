@@ -3414,6 +3414,424 @@ def build_entity_report(payload, lang, account, path) -> dict:
 
 
 
+# --------------------------------------------------------- topic & market insights
+
+
+def _topic_keyword_text(topic, style):
+    """Included and excluded keywords of one topic as two display strings
+    (raw, exactly as the user typed them, comma-separated)."""
+    t = style.t
+    include = [k["value_raw"] for k in (topic.get("keywords") or [])
+               if k["mode"] == "include"]
+    exclude = [k["value_raw"] for k in (topic.get("keywords") or [])
+               if k["mode"] == "exclude"]
+    return (", ".join(include) or "—",
+            ", ".join(exclude) or t.get("topicsNone", "None"))
+
+
+def _topic_match_label(topic, style):
+    t = style.t
+    return (t.get("topicsMatchAll", "ALL")
+            if (topic or {}).get("match_mode") == "all"
+            else t.get("topicsMatchAny", "ANY"))
+
+
+def _topic_sources_label(topic, style):
+    t = style.t
+    return {
+        "subject": t.get("topicsSourceSubject", "Subject"),
+        "body": t.get("topicsSourceBody", "Body"),
+    }.get((topic or {}).get("sources")) or t.get("topicsSourceBoth", "Both")
+
+
+def _write_topics_summary(wb, style, payload, scope_label, account_label,
+                          generated):
+    """Summary sheet of the topics workbook: every topic's definition, its
+    message totals, the index coverage and the transparency notes."""
+    t = style.t
+    topics = payload.get("topics") or []
+    coverage = payload.get("coverage") or {}
+    ws = wb.create_sheet(t.get("topicsSheetSummary", "Summary"))
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.rightToLeft = style.rtl
+    ncols = 6
+    row = _title_block(ws, style, [
+        t.get("topicsTitle", "MailDaan Topic & Market Insights"),
+        f"{t.get('account', 'Account')}: {account_label}",
+        f"{t.get('generatedAt', 'Generated')}: {generated}",
+        f"{t.get('scope', 'Scope')}: {scope_label}",
+    ], ncols)
+    row = _section(ws, row, t.get("topicsDefinitions", "Topic definitions"),
+                   style, ncols)
+    for entry in topics:
+        topic = (entry or {}).get("topic") or {}
+        stats = entry or {}
+        kpis = stats.get("kpis") or {}
+        include, exclude = _topic_keyword_text(topic, style)
+        row = _kv_block(ws, row, [
+            (t.get("topicsName", "Topic"),
+             sanitize_cell(topic.get("name") or ""), False),
+            (t.get("topicsMatching", "Matching"),
+             f"{_topic_match_label(topic, style)} • "
+             f"{_topic_sources_label(topic, style)}", False),
+            (t.get("topicsIncluded", "Included keywords"), include, False),
+            (t.get("topicsExcluded", "Excluded keywords"), exclude, False),
+            (t.get("messagesCount", "Messages"),
+             kpis.get("total") or 0, True),
+            (t.get("incomingCount", "Incoming"), kpis.get("incoming") or 0,
+             True),
+            (t.get("outgoingCount", "Outgoing"), kpis.get("outgoing") or 0,
+             True),
+            (t.get("undated", "Undated"), kpis.get("undated") or 0, True),
+        ], style)
+        row += 1
+    row = _section(ws, row, t.get("topicsCoverage", "Term index coverage"),
+                   style, ncols)
+    row = _kv_block(ws, row, [
+        (t.get("topicsCoverageTotal", "Complete archived messages"),
+         coverage.get("total") or 0, True),
+        (t.get("topicsCoveragePending", "Pending indexing"),
+         coverage.get("pending") or 0, True),
+        (t.get("topicsCoverageFull", "Fully indexed (subject and body)"),
+         coverage.get("full_text") or 0, True),
+        (t.get("topicsCoveragePartial",
+               "Partially indexed (subject- or body-only)"),
+         coverage.get("partial") or 0, True),
+        (t.get("topicsCoverageEmpty", "No textual evidence"),
+         coverage.get("empty_text") or 0, True),
+    ], style)
+    row += 1
+    row = _section(ws, row, t.get("topicsNotes", "Notes"), style, ncols)
+    for note in (payload.get("notes") or []):
+        key = (note or {}).get("key") or ""
+        row = _kv_row(ws, row, t.get(key, key), _note_text(note, style),
+                      style)
+    return ws
+
+
+def _note_text(note, style):
+    """One transparency note as a flat localized sentence (the workbook
+    states the same caveats as the workspace)."""
+    t = style.t
+    key = (note or {}).get("key") or ""
+    done = (note or {}).get("done")
+    total = (note or {}).get("total")
+    partial = (note or {}).get("partial")
+    empty = (note or {}).get("empty")
+    if key == "topics.indexPending" and total:
+        return t.get("topicsIndexPendingText",
+                     "Figures cover part of the archive: {done} of {total} "
+                     "messages indexed so far.").format(done=done, total=total)
+    if key == "topics.partialText":
+        return t.get("topicsPartialTextText",
+                     "Some archived messages carry partial text evidence "
+                     "({partial} subject- or body-only, {empty} with no "
+                     "text); figures are computed over what exists.").format(
+                         partial=partial or 0, empty=empty or 0)
+    if key == "topics.notAdditive":
+        return t.get("topicsNotAdditiveText",
+                     "Topics are not additive: one message may belong to "
+                     "several topics, so topic totals must not be summed.")
+    if key == "topics.anyMatch":
+        return t.get("topicsAnyMatchText",
+                     "ANY matching: a message matches when it carries at "
+                     "least one included keyword.")
+    return t.get(key, key)
+
+
+def _write_topics_terms(wb, style, payload):
+    """Term-frequency sheet: words, two-word phrases and three-word phrases,
+    each with occurrences and unique messages apart."""
+    t = style.t
+    terms = payload.get("terms") or {}
+    ws = wb.create_sheet(t.get("topicsSheetTerms", "Word & phrase frequency"))
+    ncols = 3
+    row = _title_block(ws, style, [
+        t.get("topicsTermsTitle", "Word and phrase frequency"),
+        t.get("topicsTermsSubtitle",
+              "Occurrences count every occurrence; messages count the unique "
+              "archived messages carrying the term."),
+    ], ncols)
+    sections = [
+        (t.get("topicsWords", "Single words"), terms.get("words") or []),
+        (t.get("topicsBigrams", "Two-word phrases"),
+         terms.get("bigrams") or []),
+        (t.get("topicsTrigrams", "Three-word phrases"),
+         terms.get("trigrams") or []),
+    ]
+    for title, rows in sections:
+        row = _section(ws, row, title, style, ncols)
+        row = _simple_table(ws, row, [
+            t.get("topicsTerm", "Term"),
+            t.get("topicsOccurrences", "Occurrences"),
+            t.get("topicsUniqueMessages", "Messages"),
+        ], [[sanitize_cell(r.get("term") or ""), r.get("occurrences") or 0,
+             r.get("messages") or 0] for r in rows],
+            style, [44, 16, 16])
+        row += 1
+    ws.sheet_view.rightToLeft = style.rtl
+    return ws
+
+
+def _write_topics_compare(wb, style, payload):
+    """Comparative sheet: per-topic totals plus the exact pairwise overlap
+    (a count of shared messages, never a combined total)."""
+    t = style.t
+    comparison = payload.get("comparison") or {}
+    ws = wb.create_sheet(t.get("topicsSheetCompare", "Comparison"))
+    ncols = 6
+    row = _title_block(ws, style, [
+        t.get("topicsCompareTitle", "Comparative topic analysis"),
+        t.get("topicsNotAdditiveText",
+              "Topics are not additive: one message may belong to several "
+              "topics, so topic totals must not be summed."),
+    ], ncols)
+    row = _section(ws, row, t.get("topicsTotals", "Topic totals"), style,
+                   ncols)
+    row = _simple_table(ws, row, [
+        t.get("topicsName", "Topic"),
+        t.get("messagesCount", "Messages"),
+        t.get("incomingCount", "Incoming"),
+        t.get("outgoingCount", "Outgoing"),
+        t.get("firstMessage", "First message"),
+        t.get("latestMessage", "Latest message"),
+    ], [[sanitize_cell(r.get("topic_name") or ""), r.get("total") or 0,
+         r.get("incoming") or 0, r.get("outgoing") or 0,
+         (r.get("first_date") or ""), (r.get("latest_date") or "")]
+        for r in (comparison.get("topics") or [])],
+        style, [30, 14, 14, 14, 20, 20])
+    row += 1
+    row = _section(ws, row, t.get("topicsOverlap", "Exact overlap"),
+                   style, ncols)
+    row = _simple_table(ws, row, [
+        t.get("topicsTopicA", "Topic A"),
+        t.get("topicsTopicB", "Topic B"),
+        t.get("topicsSharedMessages", "Shared messages"),
+    ], [[sanitize_cell(r.get("a_name") or ""),
+         sanitize_cell(r.get("b_name") or ""), r.get("messages") or 0]
+        for r in (comparison.get("overlaps") or [])],
+        style, [30, 30, 18])
+    ws.sheet_view.rightToLeft = style.rtl
+    return ws
+
+
+def _write_topics_activity(wb, style, payload):
+    """Activity sheet: one section per topic, one row per bucket, with a
+    final undated row so each topic's column totals reconcile."""
+    t = style.t
+    topics = payload.get("topics") or []
+    ws = wb.create_sheet(t.get("sheetActivity", "Activity"))
+    ncols = 5
+    row = 1
+    first_header = None
+    for entry in topics:
+        topic = (entry or {}).get("topic") or {}
+        stats = entry or {}
+        activity = stats.get("activity")
+        if not activity:
+            continue
+        granularity = stats.get("granularity") or "month"
+        title = (t.get("activityDaily", "Daily activity")
+                 if granularity == "day" else
+                 t.get("activityMonthly", "Monthly activity")
+                 if granularity == "month" else
+                 t.get("activityYearly", "Yearly activity"))
+        row = _section(ws, row,
+                       f"{sanitize_cell(topic.get('name') or '')} — {title}",
+                       style, ncols)
+        with_drafts = bool((stats.get("scope") or {}).get("include_drafts"))
+        headers = [title, t.get("monthIncoming", "Incoming"),
+                   t.get("monthOutgoing", "Outgoing")]
+        if with_drafts:
+            headers.append(t.get("drafts", "Drafts"))
+        headers.append(t.get("messagesCol", "Messages"))
+        if first_header is None:
+            first_header = row
+        _write_header(ws, row, headers, style)
+        row += 1
+        for item in activity.get("rows") or []:
+            _value_cell(ws, row, 1, item.get("bucket") or "", style,
+                        ltr=not style.fa)
+            _value_cell(ws, row, 2, item.get("incoming") or 0, style,
+                        num=True, center=True)
+            _value_cell(ws, row, 3, item.get("outgoing") or 0, style,
+                        num=True, center=True)
+            col = 4
+            if with_drafts:
+                _value_cell(ws, row, 4, item.get("drafts") or 0, style,
+                            num=True, center=True)
+                col = 5
+            _value_cell(ws, row, col, item.get("total") or 0, style,
+                        num=True, center=True)
+            row += 1
+        if activity.get("undated"):
+            _value_cell(ws, row, 1, t.get("undated", "Undated"), style,
+                        ltr=not style.fa)
+            _value_cell(ws, row, 2, 0, style, num=True, center=True)
+            _value_cell(ws, row, 3, 0, style, num=True, center=True)
+            col = 4
+            if with_drafts:
+                _value_cell(ws, row, 4, 0, style, num=True, center=True)
+                col = 5
+            _value_cell(ws, row, col, activity.get("undated") or 0, style,
+                        num=True, center=True)
+            row += 1
+        row += 1
+    if first_header is not None:
+        _set_widths(ws, [34, 16, 16, 16, 16])
+    ws.sheet_view.rightToLeft = style.rtl
+    ws.page_setup.orientation = "landscape"
+    return ws
+
+
+def _write_topics_participants(wb, style, payload):
+    """Contacts and domains sheets: one section per topic (the same rows
+    the workspace shows, so workbook and workspace agree exactly)."""
+    t = style.t
+    topics = payload.get("topics") or []
+    ws = wb.create_sheet(t.get("sheetContacts", "Contacts"))
+    ncols = 8
+    row = 1
+    for entry in topics:
+        topic = (entry or {}).get("topic") or {}
+        stats = entry or {}
+        row = _section(ws, row, sanitize_cell(topic.get("name") or ""),
+                       style, ncols)
+        row = _simple_table(ws, row, [
+            t.get("name", "Name"), t.get("email", "Email address"),
+            t.get("domain", "Domain"), t.get("messagesCount", "Messages"),
+            t.get("incomingCount", "Incoming"),
+            t.get("outgoingCount", "Outgoing"),
+        ], [[c.get("display_name") or t.get("noName", "(no display name)"),
+             c.get("email") or "", c.get("domain") or "",
+             c.get("messages") or 0, c.get("incoming") or 0,
+             c.get("outgoing") or 0]
+            for c in (stats.get("correspondents") or [])],
+            style, [28, 34, 24, 12, 12, 12])
+        row += 1
+    ws.sheet_view.rightToLeft = style.rtl
+    ws.page_setup.orientation = "landscape"
+
+    ws = wb.create_sheet(t.get("sheetDomains", "Email Domains"))
+    ncols = 5
+    row = 1
+    for entry in topics:
+        topic = (entry or {}).get("topic") or {}
+        stats = entry or {}
+        provider_label = t.get("providerPublic", "Public email provider")
+        custom_label = t.get("providerCustom", "Custom domain")
+        org_label = t.get("confirmedOrg", "Organization domain (directory)")
+        row = _section(ws, row, sanitize_cell(topic.get("name") or ""),
+                       style, ncols)
+        row = _simple_table(ws, row, [
+            t.get("domain", "Domain"), t.get("domainType", "Domain type"),
+            t.get("uniqueCorrespondents", "Contacts"),
+            t.get("messagesCount", "Messages"),
+        ], [[d.get("domain") or "",
+             (provider_label if d.get("is_public_provider")
+              else org_label if d.get("is_organization") else custom_label),
+             d.get("contacts") or 0, d.get("messages") or 0]
+            for d in (stats.get("domains") or [])],
+            style, [30, 28, 14, 14])
+        row += 1
+    ws.sheet_view.rightToLeft = style.rtl
+    ws.page_setup.orientation = "landscape"
+    return ws
+
+
+def _write_topics_organizations(wb, style, payload):
+    """Organizations explicitly associated with each topic's contacts and
+    domains (directory associations only — never inferred)."""
+    t = style.t
+    topics = payload.get("topics") or []
+    ws = wb.create_sheet(t.get("topicsSheetOrganizations", "Organizations"))
+    ncols = 3
+    row = 1
+    for entry in topics:
+        topic = (entry or {}).get("topic") or {}
+        stats = entry or {}
+        row = _section(ws, row, sanitize_cell(topic.get("name") or ""),
+                       style, ncols)
+        orgs = stats.get("organizations") or []
+        if not orgs:
+            row = _kv_row(ws, row,
+                          t.get("topicsNoOrganizations",
+                                "No explicitly associated organization"),
+                          "", style)
+            row += 1
+            continue
+        row = _simple_table(ws, row, [
+            t.get("topicsName", "Organization"),
+            t.get("topicsAssociatedContacts", "Associated contacts"),
+            t.get("topicsAssociatedDomains", "Associated domains"),
+        ], [[o.get("name") or "",
+             ", ".join(o.get("contacts") or []) or "—",
+             ", ".join(o.get("domains") or []) or "—"]
+            for o in orgs],
+            style, [30, 50, 40])
+        row += 1
+    ws.sheet_view.rightToLeft = style.rtl
+    ws.page_setup.orientation = "landscape"
+    return ws
+
+
+def build_topics_report(payload, lang, account, path) -> dict:
+    """Create the Topic & Market Insights Excel workbook at `path`.
+
+    Reuses the report worksheet helpers and the style system; the numbers
+    are the topics payload itself — computed once by SQLite aggregation
+    over the term index — so the workbook can never disagree with the
+    workspace. Per-topic activity, contacts, domains and organizations are
+    written as labeled sections of shared sheets (multi-topic workbooks
+    stay navigable), while the term-frequency rankings and the comparative
+    block each get their own sheet. All text cells pass through the shared
+    sanitizer, so nothing can be interpreted as an Excel formula.
+    """
+    payload = payload or {}
+    style = Style(lang)
+    t = style.t
+    topics = payload.get("topics") or []
+    comparison = payload.get("comparison")
+    cfg = (topics[0] if topics else {}).get("scope") or {}
+    locale = load_locale(lang)
+    scope_label = scope_description(cfg, locale, account)
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    generated = (jalali_text(dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                 if style.fa else dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    account_label = (account or {}).get("display_name") \
+        or (account or {}).get("email") or ""
+    _write_topics_summary(wb, style, payload, scope_label, account_label,
+                          generated)
+    _write_topics_activity(wb, style, payload)
+    _write_topics_participants(wb, style, payload)
+    _write_topics_organizations(wb, style, payload)
+    if payload.get("terms"):
+        _write_topics_terms(wb, style, payload)
+    if comparison and (comparison.get("topics") or
+                       comparison.get("overlaps")):
+        _write_topics_compare(wb, style, payload)
+
+    total_messages = 0
+    for entry in topics:
+        total_messages += (entry or {}).get("kpis", {}).get("total") or 0
+    if not topics or total_messages == 0:
+        ws = wb.create_sheet(t.get("noData", "No data")[:31])
+        ws.sheet_view.rightToLeft = style.rtl
+        cell = ws.cell(row=1, column=1, value=t.get("noData", "No data"))
+        cell.font = style.title
+        cell.alignment = Alignment(horizontal=style.text_align)
+
+    wb.save(path)
+    return {
+        "path": path,
+        "topics": len(topics),
+        "messages": total_messages,
+        "sheets": [ws.title for ws in wb.worksheets],
+    }
+
+
 def _health_pascal(value) -> str:
     """'invalid_path' -> 'InvalidPath': suffix of the cat*/status* keys."""
     return "".join(part[:1].upper() + part[1:] for part in

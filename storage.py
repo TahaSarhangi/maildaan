@@ -243,6 +243,60 @@ CREATE TABLE IF NOT EXISTS org_directory_contacts (
 );
 CREATE INDEX IF NOT EXISTS idx_org_directory_contacts
     ON org_directory_contacts(email);
+
+-- Topic & Market Insights (Package 08): user-defined topics plus the
+-- per-message term index every word/phrase figure reads from. Purely local:
+-- never synchronized, scoped to this one account database, and built by the
+-- resumable extractor of topics.py (one pass over the archived text; every
+-- later figure is a SQL aggregation, so ordinary navigation never rescans a
+-- message body). Term rows are additive metadata: they cascade away with a
+-- permanently deleted message and are never edited by hand.
+--
+-- A topic is a stored definition (name, ANY/ALL matching, subject/body/both
+-- source selection, included and excluded keywords and phrases). It is a
+-- local research lens over the user's own archive — never a claim about a
+-- market, a demand, a sentiment or an intent.
+CREATE TABLE IF NOT EXISTS topics (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    match_mode TEXT NOT NULL DEFAULT 'any',   -- 'any' (ANY) | 'all' (ALL)
+    sources TEXT NOT NULL DEFAULT 'both',     -- 'subject' | 'body' | 'both'
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topics_name ON topics(name_norm);
+CREATE TABLE IF NOT EXISTS topic_keywords (
+    topic_id INTEGER NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL,       -- 'include' | 'exclude'
+    kind TEXT NOT NULL,       -- 'word' | 'phrase'
+    value TEXT NOT NULL,      -- the normalized term (tokens joined by spaces)
+    value_raw TEXT NOT NULL,  -- exactly as the user typed it
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (topic_id, mode, value)
+);
+-- One row per (message, n-gram length, source, term): n=1 single words,
+-- n=2/3 two- and three-word phrases built only inside one sentence or line
+-- (never across a boundary). `count` is the number of occurrences of the
+-- term in that source of that message — the ranking's occurrence figure —
+-- while COUNT(DISTINCT message_id) yields the unique matching messages, so
+-- the two are always reported apart. `stop` is a transparent presentation
+-- flag: stopwords (and one-character tokens) never alter a topic definition
+-- — topic keywords match the stored terms verbatim — they only keep the
+-- frequency rankings meaningful.
+CREATE TABLE IF NOT EXISTS topic_terms (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL,
+    src TEXT NOT NULL,        -- 'subject' | 'body'
+    term TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    stop INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (message_id, n, src, term)
+);
+CREATE INDEX IF NOT EXISTS idx_topic_terms_rank ON topic_terms(n, src, term);
+CREATE INDEX IF NOT EXISTS idx_topic_terms_msg ON topic_terms(message_id);
+CREATE INDEX IF NOT EXISTS idx_topic_terms_term ON topic_terms(term);
 """
 
 # FTS5 full-text index over the normalized search representation of every
@@ -296,6 +350,14 @@ def normalize_name(value: str) -> str:
         return ""
     text = unicodedata.normalize("NFKC", str(value)).translate(_PERSIAN_MAP)
     return " ".join(_CONTROL_RE.sub(" ", text.casefold()).split())
+
+
+# Word tokens for the topic term filters: letters and digits (Unicode —
+# Persian/Arabic script included), underscore NOT a word character, exactly
+# the tokenization the term index builds with (topics.py). The drill-down of
+# one frequency row uses it to derive the n-gram length of the drilled term,
+# so the drilled message set is exactly the set the row counted.
+_TERM_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 # Restrained tag color palette (shared with the frontend). An empty or
@@ -499,6 +561,16 @@ class ArchiveDB:
                     self.conn.execute(
                         "ALTER TABLE messages ADD COLUMN thread_attempts "
                         "INTEGER NOT NULL DEFAULT 0")
+                # Topic term-index lifecycle (topic insights): NULL while the
+                # message is still pending (never indexed); 'ok' once both
+                # the subject and the body carried text; 'subject_only' or
+                # 'body_only' when exactly one source did; 'empty' when the
+                # message has no textual evidence at all. Existing archives
+                # are upgraded in place; their rows stay pending and the
+                # resumable extractor of topics.py fills them on demand.
+                if "topic_index" not in cols:
+                    self.conn.execute(
+                        "ALTER TABLE messages ADD COLUMN topic_index TEXT")
                 fts_ok = True
                 try:
                     self.conn.executescript(FTS_SQL)
@@ -1196,6 +1268,42 @@ class ArchiveDB:
             clauses.append(
                 f"EXISTS (SELECT 1 FROM attachments a3 "
                 f"WHERE a3.message_id = {a}.id)")
+        if filters.get("topic_id"):
+            # One Topic & Market Insights figure: the exact messages behind
+            # one topic statistic or ranking row. The predicate re-evaluates
+            # the stored topic definition over the term index, so the drilled
+            # list and the figure are always the same message set — a
+            # definition change flows through both identically.
+            clause = self.topic_predicate(filters["topic_id"], alias=a)
+            clauses.append(clause[0])
+            params += clause[1]
+        elif filters.get("topic_ids_both"):
+            # The exact overlap row of the comparative analysis: messages
+            # matching BOTH topic definitions at once. Two predicates are
+            # AND-ed (a message in either set alone is not shared), so the
+            # drilled list is exactly the intersection the comparison
+            # counted — never an approximation.
+            pair = [int(x) for x in filters["topic_ids_both"][:2]]
+            for tid in pair:
+                clause = self.topic_predicate(tid, alias=a)
+                clauses.append(clause[0])
+                params += clause[1]
+        raw_term = filters.get("topic_term")
+        if raw_term and str(raw_term).strip():
+            # One word/phrase-frequency row: the exact messages whose
+            # indexed terms include the term. The n-gram length is derived
+            # from the term itself (one token = single word, more = phrase),
+            # so the drilled list is exactly the set behind the ranking row —
+            # the same rows the ranking counted with COUNT(DISTINCT).
+            norm = normalize_text(str(raw_term)).strip()
+            if norm:
+                toks = _TERM_TOKEN_RE.findall(norm)
+                if toks:
+                    term = " ".join(toks)
+                    clauses.append(
+                        f"EXISTS (SELECT 1 FROM topic_terms t WHERE "
+                        f"t.message_id = {a}.id AND t.n = ? AND t.term = ?)")
+                    params += [len(toks), term]
         # Local organization filters (Package 03): starred flag, tags and
         # manual collections. A tag list that yields no valid id still
         # constrains to nothing — it must never silently broaden the search
@@ -4727,6 +4835,414 @@ class ArchiveDB:
                 (org_id, clean))
             self.conn.commit()
             return True
+
+    # --------------------------------------------------------- topic insights
+
+    def topic_pending_count(self):
+        """Messages still waiting for the term index (complete rows only).
+
+        Partial rows (archived without full metadata) are never offered to
+        the extractor; their terms stay unknown instead of half-indexed.
+        """
+        with self._lock:
+            (n,) = self.conn.execute(
+                "SELECT COUNT(*) FROM messages "
+                "WHERE topic_index IS NULL AND complete = 1").fetchone()
+            return n
+
+    def topic_fetch_rows(self, batch_size):
+        """One bounded batch of pending messages with their stored text.
+
+        The subject and the plain body live in the archive database (written
+        at synchronization time), so the extraction never opens an EML file
+        and never touches an attachment payload.
+        """
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT id, subject, plain_body FROM messages "
+                "WHERE topic_index IS NULL AND complete = 1 "
+                "ORDER BY id LIMIT ?", (int(batch_size),)).fetchall()]
+
+    def topic_apply_batch(self, terms_by_message, indexes):
+        """Persist one extraction batch: term rows plus the lifecycle mark.
+
+        ``terms_by_message`` maps a message id to a list of
+        (n, src, term, count, stop) rows; ``indexes`` maps it to its
+        'topic_index' lifecycle value. The batch only ever inserts rows and
+        fills a NULL column, so a cancellation mid-run leaves a partially
+        indexed archive that the next run completes from where it stopped.
+        """
+        rows = []
+        for mid, terms in terms_by_message.items():
+            for n, src, term, count, stop in terms:
+                rows.append((mid, n, src, term, count, stop))
+        with self._lock:
+            if rows:
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO topic_terms "
+                    "(message_id, n, src, term, count, stop) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", rows)
+            for mid, status in indexes.items():
+                self.conn.execute(
+                    "UPDATE messages SET topic_index = ? WHERE id = ?",
+                    (status, int(mid)))
+            self.conn.commit()
+
+    def topic_reparse(self, message_ids=None):
+        """Reset rows back to pending so the extractor reads them again.
+
+        An explicit user request: the term rows of the selected messages are
+        dropped and their lifecycle mark cleared. Without ids the whole index
+        is reset. Message data is never touched.
+        """
+        with self._lock:
+            if message_ids:
+                marks = ",".join("?" * len(message_ids))
+                params = [int(i) for i in message_ids]
+                self.conn.execute(
+                    f"DELETE FROM topic_terms WHERE message_id IN ({marks})",
+                    params)
+                self.conn.execute(
+                    f"UPDATE messages SET topic_index = NULL "
+                    f"WHERE id IN ({marks})", params)
+            else:
+                self.conn.execute("DELETE FROM topic_terms")
+                self.conn.execute(
+                    "UPDATE messages SET topic_index = NULL")
+            self.conn.commit()
+
+    def topic_index_status(self):
+        """Coverage of the term index over the complete rows of the archive."""
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT COUNT(*) AS total,
+                          COALESCE(SUM(topic_index IS NULL), 0) AS pending,
+                          COALESCE(SUM(topic_index = 'ok'), 0) AS full_text,
+                          COALESCE(SUM(topic_index IN
+                                       ('subject_only', 'body_only')), 0)
+                              AS partial,
+                          COALESCE(SUM(topic_index = 'empty'), 0) AS empty_text
+                   FROM messages WHERE complete = 1""").fetchone()
+            return dict(row)
+
+    def topic_list(self):
+        """Every stored topic definition with its keyword counts."""
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(
+                """SELECT t.id AS id, t.name AS name,
+                          t.match_mode AS match_mode, t.sources AS sources,
+                          t.note AS note, t.created_at AS created_at,
+                          t.updated_at AS updated_at,
+                          (SELECT COUNT(*) FROM topic_keywords k
+                           WHERE k.topic_id = t.id AND k.mode = 'include')
+                              AS include_count,
+                          (SELECT COUNT(*) FROM topic_keywords k
+                           WHERE k.topic_id = t.id AND k.mode = 'exclude')
+                              AS exclude_count
+                   FROM topics t ORDER BY t.name ASC""").fetchall()]
+
+    def topic_get(self, topic_id):
+        """One topic definition with its keywords, or None."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT id, name, match_mode, sources, note, created_at, "
+                "updated_at FROM topics WHERE id = ?",
+                (int(topic_id),)).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["keywords"] = [dict(r) for r in self.conn.execute(
+                "SELECT mode, kind, value, value_raw, position "
+                "FROM topic_keywords WHERE topic_id = ? "
+                "ORDER BY mode ASC, position ASC", (int(topic_id),)
+            ).fetchall()]
+            return result
+
+    def topic_create(self, name, match_mode, sources, note, keywords):
+        """Create one topic definition. Returns its id, or None when the
+        name is empty or already taken."""
+        clean = str(name or "").strip()
+        norm = normalize_name(clean)
+        if not norm:
+            return None
+        with self._lock:
+            try:
+                cur = self.conn.execute(
+                    "INSERT INTO topics (name, name_norm, match_mode, "
+                    "sources, note, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (clean, norm, str(match_mode or "any"),
+                     str(sources or "both"), str(note or ""),
+                     utc_now_iso(), utc_now_iso()))
+            except sqlite3.IntegrityError:
+                return None
+            topic_id = cur.lastrowid
+            self._topic_store_keywords(topic_id, keywords)
+            self.conn.commit()
+            return topic_id
+
+    def topic_update(self, topic_id, name, match_mode, sources, note,
+                     keywords):
+        """Rename and/or re-define one topic. A name clash with another
+        topic is rejected (None), as is an unknown topic id (False); the
+        definition change never touches the term index — the index is
+        definition-independent, so changing a topic re-evaluates it over
+        the same indexed terms."""
+        topic_id = int(topic_id)
+        clean = str(name or "").strip()
+        norm = normalize_name(clean)
+        if not norm:
+            return False
+        with self._lock:
+            clash = self.conn.execute(
+                "SELECT id FROM topics WHERE name_norm = ? AND id <> ?",
+                (norm, topic_id)).fetchone()
+            if clash is not None:
+                return None
+            cur = self.conn.execute(
+                "UPDATE topics SET name = ?, name_norm = ?, match_mode = ?, "
+                "sources = ?, note = ?, updated_at = ? WHERE id = ?",
+                (clean, norm, str(match_mode or "any"),
+                 str(sources or "both"), str(note or ""),
+                 utc_now_iso(), topic_id))
+            if cur.rowcount == 0:
+                # Unknown topic: refuse here, before the keyword rows would
+                # violate their foreign key to a topics row that does not
+                # exist.
+                return False
+            self._topic_store_keywords(topic_id, keywords)
+            self.conn.commit()
+            return True
+
+    def _topic_store_keywords(self, topic_id, keywords):
+        """Replace the keyword rows of one topic (normalized and validated
+        by the caller; storage only persists them)."""
+        self.conn.execute(
+            "DELETE FROM topic_keywords WHERE topic_id = ?", (int(topic_id),))
+        rows = []
+        for i, kw in enumerate(keywords or []):
+            rows.append((int(topic_id), str(kw["mode"]), str(kw["kind"]),
+                         str(kw["value"]), str(kw["value_raw"]), int(i)))
+        if rows:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO topic_keywords "
+                "(topic_id, mode, kind, value, value_raw, position) "
+                "VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+    def topic_delete(self, topic_id):
+        """Delete one topic definition and only its keyword rows. The term
+        index and every archived message stay exactly where they are."""
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM topics WHERE id = ?", (int(topic_id),))
+            self.conn.commit()
+            return True
+
+    @staticmethod
+    def _topic_src_marks(sources):
+        """Literal SQL source list of one topic's source selection. The
+        values are constrained to the two stored literals, so inlining them
+        cannot inject anything."""
+        if sources == "subject":
+            return "'subject'"
+        if sources == "body":
+            return "'body'"
+        return "'subject','body'"
+
+    def topic_predicate(self, topic_id, alias="m"):
+        """Canonical SQL fragment (AND-able) selecting exactly the messages
+        of one topic definition.
+
+        The fragment addresses the messages table through ``alias`` and
+        re-evaluates the stored definition over topic_terms, so the topic
+        statistics, its drilled message list and the exported workbook all
+        share one definition of the message set — a figure and its drill can
+        never drift apart. ANY/ALL applies to the included terms; the
+        excluded ones always apply. Returns ('0', []) for an unknown,
+        keyword-less or include-less topic: an undefined topic matches
+        nothing, never the whole archive.
+        """
+        topic_id = int(topic_id)
+        with self._lock:
+            topic = self.conn.execute(
+                "SELECT match_mode, sources FROM topics WHERE id = ?",
+                (topic_id,)).fetchone()
+            if topic is None:
+                return "0", []
+            kws = [dict(r) for r in self.conn.execute(
+                "SELECT mode, kind, value FROM topic_keywords "
+                "WHERE topic_id = ?", (topic_id,)).fetchall()]
+        src_marks = self._topic_src_marks(topic["sources"])
+        inc_conds, inc_params = [], []
+        exc_conds, exc_params = [], []
+        for kw in kws:
+            # The n-gram length of the stored term: one for a word, the
+            # token count for a phrase (the normalized value joins its
+            # tokens with single spaces).
+            n = 1 if kw["kind"] == "word" else max(
+                1, len(str(kw["value"]).split()))
+            exists = (f"EXISTS (SELECT 1 FROM topic_terms t "
+                      f"WHERE t.message_id = {alias}.id AND t.n = {int(n)} "
+                      f"AND t.src IN ({src_marks}) AND t.term = ?)")
+            if str(kw["mode"]) == "exclude":
+                exc_conds.append("NOT " + exists)
+                exc_params.append(str(kw["value"]))
+            else:
+                inc_conds.append(exists)
+                inc_params.append(str(kw["value"]))
+        if not inc_conds:
+            return "0", []
+        joiner = " AND " if topic["match_mode"] == "all" else " OR "
+        sql = "(" + joiner.join(inc_conds) + ")"
+        if exc_conds:
+            sql += " AND " + " AND ".join(exc_conds)
+        return sql, inc_params + exc_params
+
+    def topic_message_count(self, topic_id):
+        """Number of messages matching one topic definition (no temp table:
+        a single bounded aggregate over topic_terms)."""
+        pred, params = self.topic_predicate(topic_id)
+        if pred == "0":
+            return 0
+        with self._lock:
+            (n,) = self.conn.execute(
+                f"SELECT COUNT(*) FROM messages m WHERE {pred}",
+                params).fetchone()
+            return n
+
+    def topic_materialize(self, name, topic_id, own_addresses=(),
+                          direction="both", include_drafts=False,
+                          date_from=None, date_to=None, folder_ids=()):
+        """temp.name in the analytics-scope shape: exactly the messages of
+        one topic definition, with their classified direction and date, so
+        every analytics aggregate (KPIs, activity, correspondents, domains)
+        reads the topic's message set through the very aggregations of the
+        analytics workspace. The optional date window and folder selection
+        narrow the set without changing how the definition is evaluated.
+        """
+        pred, pred_params = self.topic_predicate(topic_id)
+        expr, expr_params = self._direction_expr(own_addresses)
+        clauses = [pred]
+        params = list(expr_params) + list(pred_params)
+        if date_from is not None:
+            clauses.append("m.date_ts >= ?")
+            params.append(int(date_from))
+        if date_to is not None:
+            clauses.append("m.date_ts <= ?")
+            params.append(int(date_to))
+        folders = [int(f) for f in (folder_ids or []) if f]
+        if folders:
+            marks = ",".join("?" * len(folders))
+            clauses.append(
+                f"m.id IN (SELECT message_id FROM message_folders "
+                f"WHERE folder_id IN ({marks}))")
+            params.extend(folders)
+        outer = []
+        if not include_drafts:
+            outer.append("t.direction <> 'draft'")
+        if direction in ("incoming", "outgoing"):
+            outer.append("t.direction = ?")
+            params.append(direction)
+        filter_sql = ("WHERE " + " AND ".join(outer)) if outer else ""
+        sql = (f'CREATE TEMP TABLE "{name}" AS '
+               "SELECT * FROM ("
+               "SELECT m.id AS message_id, m.date_ts, "
+               "NULLIF(m.date_utc, '') AS date_text, "
+               "m.complete AS complete, "
+               f"({expr}) AS direction "
+               "FROM messages m WHERE "
+               + " AND ".join(clauses) + f") AS t {filter_sql}")
+        with self._lock:
+            self.conn.execute(f'DROP TABLE IF EXISTS temp."{name}"')
+            self.conn.execute(sql, params)
+
+    def topic_term_ranking(self, n, limit=25, date_from=None, date_to=None,
+                           folder_ids=(), min_len=2, own_addresses=None,
+                           direction="both", include_drafts=False):
+        """Top terms of one n-gram length over an optional period/folder
+        window.
+
+        Each row reports the term, its total occurrences (SUM count) and the
+        unique messages carrying it (COUNT DISTINCT): the two figures are
+        always reported apart — an occurrence count is never presented as a
+        message count. Stopword-flagged terms and one-character tokens stay
+        out of the ranking; the flags are presentation-level only, the
+        stored terms are never altered and a topic keyword always matches
+        its terms verbatim.
+
+        Direction and drafts follow the same toolbar semantics as the topic
+        statistics (the shared classifier of every workspace), so the
+        ranking and its drill-down cover exactly the same messages.
+        """
+        clauses = ["tt.n = ?", "tt.stop = 0"]
+        params = [int(n)]
+        if n == 1:
+            clauses.append("length(tt.term) >= ?")
+            params.append(int(min_len))
+        # Message-level window (period, folders, direction, drafts). The
+        # classifier runs once per message inside the subquery, never once
+        # per term row: a ranking aggregates millions of term rows, and
+        # evaluating the draft/direction CASE per row made the ranking a
+        # background job instead of an interactive figure.
+        msg_clauses = []
+        msg_params = []
+        if date_from is not None:
+            msg_clauses.append("m.date_ts >= ?")
+            msg_params.append(int(date_from))
+        if date_to is not None:
+            msg_clauses.append("m.date_ts <= ?")
+            msg_params.append(int(date_to))
+        if folder_ids:
+            marks = ",".join("?" * len(folder_ids))
+            msg_clauses.append(
+                f"m.id IN (SELECT message_id FROM message_folders "
+                f"WHERE folder_id IN ({marks}))")
+            msg_params += [int(f) for f in folder_ids]
+        # Optional direction/drafts window: the same classifier the topic
+        # statistics materialize, applied on the joined messages table so
+        # the ranking and the drill-down of one of its rows agree exactly.
+        if own_addresses is not None and (
+                direction in ("incoming", "outgoing") or not include_drafts):
+            expr, expr_params = self._direction_expr(own_addresses)
+            if not include_drafts:
+                msg_clauses.append(f"({expr}) <> 'draft'")
+                msg_params += list(expr_params)
+            if direction in ("incoming", "outgoing"):
+                msg_clauses.append(f"({expr}) = ?")
+                msg_params += list(expr_params) + [str(direction)]
+        if msg_clauses:
+            clauses.append("tt.message_id IN (SELECT m.id FROM messages m "
+                           "WHERE " + " AND ".join(msg_clauses) + ")")
+            params += msg_params
+        where = " AND ".join(clauses)
+        sql = f"""SELECT tt.term AS term, SUM(tt.count) AS occurrences,
+                         COUNT(DISTINCT tt.message_id) AS messages
+                  FROM topic_terms tt
+                  WHERE {where}
+                  GROUP BY tt.term
+                  ORDER BY occurrences DESC, messages DESC, tt.term ASC
+                  LIMIT ?"""
+        params.append(int(limit))
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def topic_set_overlap(self, name_a, name_b):
+        """Messages shared by two materialized topic sets (the exact
+        intersection of the two message sets, not an estimate)."""
+        with self._lock:
+            (n,) = self.conn.execute(
+                f'SELECT COUNT(*) FROM temp."{name_a}" a '
+                f'JOIN temp."{name_b}" b '
+                f'ON b.message_id = a.message_id').fetchone()
+            return n
+
+    def message_count(self):
+        """Total archived messages of this account database (content-level
+        dedup: one row per unique message, exactly as the KPIs count)."""
+        with self._lock:
+            (n,) = self.conn.execute(
+                "SELECT COUNT(*) FROM messages").fetchone()
+            return n
 
 
 def content_hash_of(raw: bytes) -> str:

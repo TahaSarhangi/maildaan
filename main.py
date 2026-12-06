@@ -34,6 +34,7 @@ import search
 import security
 import storage
 import threads
+import topics
 import updater
 
 logger = logging.getLogger("maildaan")
@@ -133,6 +134,16 @@ class AppApi:
         self.threads_cancel = None
         self.threads_thread = None
         self.threads_account_id = None
+        # Term-index extraction for the Topic & Market Insights workspace:
+        # one resumable background pass over the archived text per account.
+        # Strictly additive rows (the topic_terms index plus the lifecycle
+        # column of messages), never a rewrite of archived content, and
+        # restart-safe: each processed row is marked, so an interrupted run
+        # continues exactly where it stopped.
+        self.topics_state = None
+        self.topics_cancel = None
+        self.topics_thread = None
+        self.topics_account_id = None
         self.bootstrapped = False  # set by getInitialState (frontend live)
         self._password = ""  # in-memory only, cleared when sync ends
         self._lock = threading.Lock()
@@ -665,6 +676,35 @@ class AppApi:
         application lock, or a synchronization that adds messages — a
         cancelled run restarts from the first unprocessed row, so no work
         is lost and no half-extracted state is ever presented as final."""
+        if self._locked():
+            return "application locked"
+        active = self.settings.get("active_account_id")
+        if active and str(active) != str(account_id):
+            return "active account changed"
+        if self.sync_running() and self.sync_account_id == account_id:
+            return "synchronization started"
+        return None
+
+    # ------------------------------------------------------ term index extraction
+
+    def topics_running(self) -> bool:
+        return bool(self.topics_thread and self.topics_thread.is_alive())
+
+    def _abort_topics(self, reason: str = "") -> None:
+        """Cancel an ongoing term-index extraction. The extraction only
+        ever inserts additive rows, so cancelling is always safe: the
+        messages already indexed stay marked, and the next run continues
+        from there."""
+        if self.topics_cancel:
+            self.topics_cancel.set()
+        if reason:
+            logger.info("topic extraction cancelled (%s)", reason)
+
+    def _topics_abort_reason(self, account_id):
+        """Why an ongoing term-index extraction must stop, or None. Same
+        guards as the thread extraction: the run must never outlive the
+        account it reads, the application lock, or a synchronization that
+        adds messages to the archive it is indexing."""
         if self._locked():
             return "application locked"
         active = self.settings.get("active_account_id")
@@ -1856,6 +1896,268 @@ class AppApi:
         config.update_settings(lambda s: s.update(
             contact_inactive_days=value))
         return {"ok": True, "days": value}
+
+    # --------------------------------------------------- topic & market insights
+    #
+    # Topic & Market Insights endpoints. Every endpoint resolves the active
+    # account and works only on its own archive database, so topic data can
+    # never cross accounts; all data stays local, nothing touches IMAP and
+    # no external service is ever contacted — a topic is a stored local
+    # research lens over the user's own archived correspondence, never a
+    # claim about a verified market, demand, sentiment or intent.
+
+    @requires_unlock
+    @user_facing
+    def topicsStatus(self):
+        """Term-index coverage of the active account.
+
+        Returns the extraction progress plus the counts of messages still
+        pending, fully indexed, partially indexed (subject- or body-only
+        text evidence) and without textual evidence. The workspace
+        withholds or labels its figures while pending is non-zero, so the
+        user always knows why a number covers only part of the archive.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        snapshot = None
+        if self.topics_state and \
+                self.topics_state.account_id == account["id"]:
+            snapshot = self.topics_state.snapshot()
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                pending = db.topic_pending_count()
+                coverage = db.topic_index_status()
+        except Exception:
+            logger.error("topics status failed\n%s", traceback.format_exc())
+            return {"error_key": "topics.failed"}
+        if snapshot:
+            snapshot["pending"] = pending
+            snapshot["coverage"] = coverage
+            return snapshot
+        return {"running": False, "status": "idle", "pending": pending,
+                "done": 0, "total": 0, "percent": 0.0, "terms": 0,
+                "coverage": coverage, "account_id": account["id"],
+                "elapsed_seconds": 0.0, "error_key": ""}
+
+    @requires_unlock
+    @user_facing
+    def topicsExtract(self):
+        """Start the resumable term-index extraction of the active account,
+        or report that one is already running.
+
+        The extraction reads the stored subject and plain body of every
+        archived message once, in batches, and persists the term index. It
+        is restart-safe: every processed row is marked, so closing,
+        cancelling or switching accounts only pauses the work — the next
+        run continues with the first unprocessed message. Message bodies
+        are never rescanned by the ordinary navigation afterwards: every
+        figure is a SQL aggregation over the index.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.topics_running():
+            return {"error_key": "topics.alreadyRunning"}
+        if self.sync_running() and self.sync_account_id == account["id"]:
+            return {"error_key": "topics.syncRunning"}
+        if self.threads_running() and \
+                self.threads_account_id == account["id"]:
+            return {"error_key": "topics.threadsRunning"}
+        self.topics_cancel = threading.Event()
+        state = topics.TopicExtractionState()
+        state.begin(account["id"])
+        self.topics_state = state
+        self.topics_account_id = account["id"]
+
+        def run():
+            account_id = account["id"]
+            try:
+                with storage.ArchiveDB(paths["db"]) as db:
+                    topics.extract_topic_index(
+                        db, state,
+                        cancel=self.topics_cancel,
+                        abort_check=lambda: self._topics_abort_reason(
+                            account_id))
+            except Exception:
+                logger.error("topic extraction crashed\n%s",
+                             traceback.format_exc())
+                state.finish("error", "topics.extractFailed")
+            finally:
+                self.topics_account_id = None
+
+        self.topics_thread = threading.Thread(
+            target=run, name="maildaan-topics", daemon=True)
+        self.topics_thread.start()
+        return {"ok": True}
+
+    @requires_unlock
+    def topicsCancel(self):
+        """Cancel an ongoing term-index extraction. Already indexed
+        messages stay marked; nothing is lost."""
+        self._abort_topics("user request")
+        return {"ok": True}
+
+    @requires_unlock
+    @user_facing
+    def topicsTerms(self, options_json):
+        """Word and phrase frequency rankings of the active account, see
+        topics.term_frequency."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.term_frequency(db, account, options)
+        except Exception as exc:
+            logger.error("topics terms failed\n%s", traceback.format_exc())
+            return {"error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicsList(self):
+        """Every stored topic definition of the active account with its
+        live message count."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return {"topics": topics.topic_list(db)}
+        except Exception as exc:
+            logger.error("topics list failed\n%s", traceback.format_exc())
+            return {"error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicCreate(self, options_json):
+        """Create one topic definition (validated before storage)."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.create_topic(
+                    db, options.get("name") or "",
+                    str(options.get("match") or "any"),
+                    str(options.get("sources") or "both"),
+                    options.get("include") or [],
+                    options.get("exclude") or [],
+                    options.get("note") or "")
+        except Exception as exc:
+            logger.error("topic create failed\n%s", traceback.format_exc())
+            return {"ok": False, "error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicUpdate(self, options_json):
+        """Re-define one topic. The term index is definition-independent,
+        so no re-indexing follows — the new definition is evaluated over
+        the already indexed terms."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.update_topic(
+                    db, options.get("id") or 0,
+                    options.get("name") or "",
+                    str(options.get("match") or "any"),
+                    str(options.get("sources") or "both"),
+                    options.get("include") or [],
+                    options.get("exclude") or [],
+                    options.get("note") or "")
+        except Exception as exc:
+            logger.error("topic update failed\n%s", traceback.format_exc())
+            return {"ok": False, "error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicDelete(self, options_json):
+        """Delete one topic definition and only its keyword rows."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.delete_topic(db, options.get("id") or 0)
+        except Exception as exc:
+            logger.error("topic delete failed\n%s", traceback.format_exc())
+            return {"ok": False, "error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicStats(self, options_json):
+        """Full statistics payload of one topic definition, see
+        topics.topic_stats."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.topic_stats(db, account,
+                                          options.get("id") or 0, options)
+        except Exception as exc:
+            logger.error("topic stats failed\n%s", traceback.format_exc())
+            return {"error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicsCompare(self, options_json):
+        """Comparative analysis of the selected topics (exact pairwise
+        overlap included), see topics.compare."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        options = self._parse_options(options_json)
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                return topics.compare(db, account,
+                                      options.get("topic_ids") or [],
+                                      options)
+        except Exception as exc:
+            logger.error("topics compare failed\n%s", traceback.format_exc())
+            return {"error_key": "topics.failed",
+                    "error_detail": str(exc)}
+
+    @requires_unlock
+    @user_facing
+    def topicsExport(self, options_json):
+        """Excel workbook of the Topic & Market Insights workspace (native
+        Save As). The workbook covers every topic of the request and the
+        term-frequency rankings, never just the visible tab."""
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "export.failed"}
+        options = self._parse_options(options_json)
+        lang = self._analytics_lang(options)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = dialogs.save_dialog(
+            "MailDaan", f"maildaan-topics-{stamp}.xlsx", extension="xlsx")
+        if not target:
+            return None
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                payload = topics.export_payload(
+                    db, account, options.get("topic_ids") or [], options)
+            summary = export.build_topics_report(payload, lang, account,
+                                                 target)
+        except Exception as exc:
+            logger.error("topics export failed\n%s", traceback.format_exc())
+            return {"error_key": "export.failed",
+                    "error_detail": str(exc)}
+        return summary
 
     # ------------------------------------------------------- organization
     #

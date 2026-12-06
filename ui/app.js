@@ -160,7 +160,7 @@ const VIEW_TITLES = {
   archive: "nav.archive", sync: "nav.syncEmails", settings: "nav.settings",
   analytics: "nav.analytics", account: "accounts.add", language: "appName",
   health: "nav.health", messageSecurity: "security.screenTitle",
-  contacts: "nav.contacts",
+  contacts: "nav.contacts", topics: "nav.topics",
 };
 
 function show(view, opts) {
@@ -174,6 +174,11 @@ function show(view, opts) {
     disposeContactsCharts();
     const co = state.contacts;
     if (co && co.threadsPoll) { clearTimeout(co.threadsPoll); co.threadsPoll = null; }
+  }
+  if (state.view === "topics" && view !== "topics") {
+    disposeTopicsCharts();
+    const tp = state.topics;
+    if (tp && tp.poll) { clearTimeout(tp.poll); tp.poll = null; }
   }
   state.view = view;
   for (const el of document.querySelectorAll("#content > section")) el.classList.add("hidden");
@@ -191,6 +196,7 @@ function updateNav() {
   $("navArchive").classList.toggle("active", state.view === "archive");
   $("navAnalytics").classList.toggle("active", state.view === "analytics");
   $("navContacts").classList.toggle("active", state.view === "contacts");
+  $("navTopics").classList.toggle("active", state.view === "topics");
   $("navSync").classList.toggle("active", state.view === "sync");
   $("navHealth").classList.toggle("active", state.view === "health");
   $("navSettings").classList.toggle("active", state.view === "settings");
@@ -332,6 +338,23 @@ async function applyLanguage(lang) {
     else if (co) loadContactsDirectory();
     else goContacts();
   }
+  if (state.view === "topics") {
+    // Same contract as the other workspaces: the cached payloads stay
+    // valid (figures are language-independent), only their labels are
+    // rendered again in the new language.
+    const tp = state.topics;
+    if (tp) {
+      renderTopicBar();
+      if (tp.tab === "terms") {
+        if (tp.terms) renderTopicTerms(tp.terms);
+      } else if (tp.tab === "compare") {
+        renderComparePick();
+        if (tp.compare) renderTopicsCompare(tp.compare);
+      } else if (tp.payload) {
+        renderTopicStats(tp.payload);
+      }
+    }
+  }
   if (reportState && reportState.open) renderReportDialog();
   if (state.update.popoverOpen) renderUpdatePopover();
   updateTopbar();
@@ -347,6 +370,11 @@ function applyTheme(theme) {
     renderAnalytics(state.analytics.payload);
   if (state.view === "contacts" && state.contacts && state.contacts.payload)
     renderContactsProfile(state.contacts.payload);
+  if (state.view === "topics" && state.topics && state.topics.tab === "topics" &&
+      state.topics.payload)
+    // The charts read the CSS variables once per render, so a theme change
+    // re-renders them in the new palette like the other workspaces.
+    renderTopicStats(state.topics.payload);
 }
 
 async function toggleTheme() {
@@ -524,6 +552,9 @@ async function doSwitch(id) {
   // Same for the Contacts & Organizations workspace: its directory and
   // profiles are computed from the other account's archive.
   state.contacts = null;
+  // Same for the Topic & Market Insights workspace: its term index, topic
+  // definitions and computed figures live in the other account's archive.
+  state.topics = null;
   // Same for organization data: tags, stars, notes and collections live in
   // the other account's archive and must never leak across.
   state.org = freshOrgState();
@@ -535,6 +566,7 @@ async function doSwitch(id) {
   if (state.view === "sync") renderSyncScreen();
   if (state.view === "analytics") goAnalytics();
   if (state.view === "contacts") goContacts();
+  if (state.view === "topics") goTopics();
   if (state.view === "health") goHealth();
 }
 
@@ -955,6 +987,7 @@ async function deleteMessagesFromArchive(ids, scopedToFolder) {
           // reason a completed sync does.
           markAnalyticsStale();
           markContactsStale();
+          markTopicsStale();
           if (state.view === "archive") {
             loadFolders();
             loadOrganization();   // starred/collected/tagged counts change too
@@ -2152,6 +2185,7 @@ async function pollProgress() {
     // the previous state are obsolete and refresh on next visit (or now).
     if (report) markAnalyticsStale();
     if (report) markContactsStale();
+    if (report) markTopicsStale();
     if (report) {
       state.syncReport = report;
       state.accounts = await api().getAccounts();
@@ -6073,13 +6107,17 @@ function renderDrillBar() {
     .replace("{label}", drill.labelParam || "")
     .replace("{name}", drill.labelParam || "")
     .replace("{domain}", drill.labelParam || "");
-  // A drill opened from the Contacts & Organizations workspace returns
-  // there instead of to the analytics view; the same shared bar states it.
+  // A drill opened from the Contacts & Organizations or the Topic & Market
+  // Insights workspace returns there instead of to the analytics view; the
+  // same shared bar states it.
   const fromContacts = drill.back === "contacts";
+  const fromTopics = drill.back === "topics";
   const backLabel = fromContacts
     ? coKey("backToContacts", "Back to contacts")
-    : anKey("backToAnalytics", "Back to analytics");
-  const backIcon = fromContacts ? "user" : "chart";
+    : fromTopics
+      ? tpKey("backToTopics", "Back to topics")
+      : anKey("backToAnalytics", "Back to analytics");
+  const backIcon = fromContacts ? "user" : fromTopics ? "chart" : "chart";
   // The profile entry point of the drilled entity (a correspondent or a
   // domain ranking of the analytics workspace, or a profile figure): the
   // filters of the drill itself identify the entity, so one click opens it.
@@ -6092,7 +6130,8 @@ function renderDrillBar() {
   bar.innerHTML =
     '<span class="drill-label">' + icon(fromContacts ? "user" : "chart") +
       esc(fromContacts ? coKey("drillFromContacts", "Contacts & Organizations")
-                       : anKey("drillFrom", "Analytics scope")) + "</span>" +
+                       : fromTopics ? tpKey("drillFromTopics", "Topic & Market Insights")
+                                    : anKey("drillFrom", "Analytics scope")) + "</span>" +
     '<span class="drill-scope">' + esc(label) + "</span>" +
     (profile ? '<button class="btn drill-profile" id="drillProfile">' +
       icon("user") + esc(coKey("openProfile", "Open profile")) + "</button>" : "") +
@@ -6101,7 +6140,7 @@ function renderDrillBar() {
     '<button class="btn drill-clear" id="drillClear" title="' +
       esc(t("common.close", "Close")) + '">' + icon("x") + "</button>";
   $("drillBack").addEventListener("click", () =>
-    fromContacts ? goContacts() : goAnalytics());
+    fromContacts ? goContacts() : fromTopics ? goTopics() : goAnalytics());
   const prof = $("drillProfile");
   if (prof) prof.addEventListener("click", () => {
     clearDrill(true);
@@ -8637,6 +8676,1263 @@ function bindSearchAndFilters() {
   });
 }
 
+/* --------------------------------------------------- topic & market insights
+ *
+ * One bilingual workspace over the user's own archived correspondence:
+ * word and phrase frequency (one-, two- and three-word terms, Persian and
+ * English side by side), user-defined topics (included/excluded keywords
+ * and phrases, ANY/ALL matching, subject/body/both), per-topic statistics
+ * with timeline and period comparison, the topic's contacts, email domains
+ * and the organizations explicitly associated with them, comparative
+ * analysis with the exact overlap, exact drill-down into the matching
+ * messages, and bilingual Excel reports.
+ *
+ * Every figure comes from the backend's term index and its SQL
+ * aggregations (topics.py); this layer only presents results and manages
+ * the local topic definitions — the only writable part, which never
+ * touches a message, a contact or an attachment record. The workspace
+ * mirrors the analytics one on purpose: the same KPI cards, the same
+ * drill-down channel (the archive drill bar is shared — a drill opened
+ * here returns here), the same chart tooling and the same honesty rules:
+ * occurrences are never presented as message counts, topics are never
+ * additive, and nothing here is a claim about a verified market, demand,
+ * sentiment or intent.
+ */
+
+function tpState() {
+  if (!state.topics) {
+    state.topics = {
+      tab: "topics", range: "all", dateFrom: "", dateTo: "",
+      direction: "both", includeDrafts: false,
+      topics: [],            // stored topic definitions
+      current: null,         // topic id of the open topic stats
+      payload: null,         // topic stats payload of the open topic
+      terms: null,           // term-frequency payload
+      comparePick: {},       // topic id -> selected for comparison
+      compare: null,         // comparison payload
+      seq: 0, loading: false, stale: false,
+      charts: {},            // echarts instances by container id
+      cardDrills: {},        // KPI card id -> { drill, drillKey, drillParam }
+      rowDrills: {},         // row id -> drill filters
+      poll: null,            // extraction polling timer
+      pollErrorShown: false,
+    };
+  }
+  return state.topics;
+}
+function tpKey(key, fallback) { return t("topics." + key, fallback); }
+
+function markTopicsStale() {
+  const tp = state.topics;
+  if (!tp) return;                 // workspace never opened: nothing cached
+  tp.stale = true;
+  if (state.view !== "topics") return;
+  goTopics();
+}
+
+// The shared toolbar options of every topics request (the analytics
+// semantics: range + custom days resolve backend-side, so a topic figure
+// and the analytics figure of the same period cover the same local days).
+function tpOptions() {
+  const tp = tpState();
+  return {
+    lang: state.lang,
+    range: tp.range,
+    date_from: tp.dateFrom,
+    date_to: tp.dateTo,
+    direction: tp.direction,
+    include_drafts: tp.includeDrafts,
+    granularity: "auto",
+    limit: 10,
+  };
+}
+
+function syncTopicsToolbar() {
+  const tp = tpState();
+  document.querySelectorAll("[data-tp-tab]").forEach((btn) => {
+    const on = btn.getAttribute("data-tp-tab") === tp.tab;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  $("tpRange").value = tp.range;
+  $("tpDateFrom").value = tp.dateFrom;
+  $("tpDateTo").value = tp.dateTo;
+  $("tpDirection").value = tp.direction;
+  $("tpDrafts").checked = tp.includeDrafts;
+  const custom = tp.range === "custom";
+  $("tpDateFrom").disabled = !custom;
+  $("tpDateTo").disabled = !custom;
+  $("tpExport").disabled = !(tp.topics || []).length;
+}
+
+function goTopics() {
+  const tp = tpState();
+  // The analytics/contacts thread pollers would keep polling with no view
+  // to refresh: they are stopped here and resumed by their own entries.
+  const an = state.analytics;
+  if (an && an.threadsPoll) { clearTimeout(an.threadsPoll); an.threadsPoll = null; }
+  const co = state.contacts;
+  if (co && co.threadsPoll) { clearTimeout(co.threadsPoll); co.threadsPoll = null; }
+  show("topics");
+  syncTopicsToolbar();
+  // The index panel always reflects the active account's coverage.
+  pollTopicsStatus();
+  if (!tp.topics.length) {
+    loadTopicsList();
+    return;
+  }
+  renderTopicBar();
+  if (tp.tab === "terms") {
+    if (tp.stale || !tp.terms) loadTopicsTerms(); else renderTopicTerms(tp.terms);
+  } else if (tp.tab === "compare") {
+    renderComparePick();
+    if (tp.compare) renderTopicsCompare(tp.compare);
+  } else {
+    if (tp.stale || !tp.payload) {
+      if (tp.current) loadTopicStats(tp.current);
+    } else if (tp.payload) {
+      renderTopicStats(tp.payload);
+    }
+  }
+}
+
+/* ------------------------------------------------------------- topic list */
+
+async function loadTopicsList() {
+  const tp = tpState();
+  let res = null;
+  try {
+    res = await api().topicsList();
+  } catch (e) { res = { error_key: "topics.failed" }; }
+  if (!res || res.error_key) { if (res) reportError(res); return; }
+  tp.topics = res.topics || [];
+  // The open topic may have vanished (deleted elsewhere): fall back to the
+  // first topic, or the empty state.
+  if (tp.current && !tp.topics.some((x) => x.id === tp.current)) tp.current = null;
+  if (!tp.current && tp.topics.length) tp.current = tp.topics[0].id;
+  tp.stale = false;
+  renderTopicBar();
+  syncTopicsToolbar();
+  if (tp.tab === "terms") loadTopicsTerms();
+  else if (tp.tab === "compare") { renderComparePick(); }
+  else if (tp.current) loadTopicStats(tp.current);
+  else renderTopicStats(null);
+}
+
+function renderTopicBar() {
+  const tp = tpState();
+  const bar = $("tpTopicBar");
+  const topics = tp.topics || [];
+  if (!topics.length) {
+    bar.innerHTML = '<div class="tp-empty-topics">' +
+      esc(tpKey("noTopics", "No topics yet. Create one to analyze its correspondence.")) +
+      "</div>";
+    return;
+  }
+  bar.innerHTML = topics.map((topic) => {
+    const on = topic.id === tp.current;
+    // The badge is the definition-level total (every matching archived
+    // message, drafts included), while the workspace figures apply the
+    // toolbar window — the two are reported apart on purpose, so the
+    // tooltip states what the badge counts.
+    const badge = tpKey("chipCount",
+      "{count} matching messages (every archived message counted, drafts included)")
+      .replace("{count}", anNum(topic.messages || 0));
+    return '<button type="button" class="tp-chip' + (on ? " active" : "") +
+      '" data-tp-topic="' + topic.id + '" title="' + esc(topic.name) +
+      " · " + esc(badge) + '">' +
+      esc(topic.name) +
+      ' <span class="tp-chip-count">' + anNum(topic.messages || 0) + "</span>" +
+      "</button>";
+  }).join("") +
+    '<button type="button" class="tp-chip tp-chip-add" id="tpChipAdd">' +
+      '<span class="tp-plus">+</span> ' + esc(tpKey("newTopic", "New topic")) +
+    "</button>";
+}
+
+/* ------------------------------------------------------------- topic stats */
+
+async function loadTopicStats(topicId) {
+  const tp = tpState();
+  if (!activeAccount()) { renderTopicStats(null); return; }
+  const seq = ++tp.seq;
+  tp.loading = true;
+  tp.current = topicId;
+  renderTopicStatsLoading(topicId);
+  const options = Object.assign({ id: topicId }, tpOptions());
+  let res = null;
+  try {
+    res = await api().topicStats(JSON.stringify(options));
+  } catch (e) { res = { error_key: "topics.failed" }; }
+  if (seq !== tp.seq) return;            // superseded by a newer request
+  tp.loading = false;
+  if (!res || res.error_key) {
+    if (res) reportError(res);
+    renderTopicStats(null);
+    return;
+  }
+  tp.payload = res;
+  tp.stale = false;
+  if (state.view === "topics" && tp.tab === "topics") renderTopicStats(res);
+}
+
+function renderTopicStatsLoading(topicId) {
+  const topic = (tpState().topics || []).find((x) => x.id === topicId);
+  $("tpTopicContent").innerHTML =
+    '<div class="card tp-loading">' +
+      '<h2 class="card-title">' + esc(topic ? topic.name : "") + "</h2>" +
+      '<p class="muted">' + esc(tpKey("computing", "Analyzing the topic's correspondence…")) +
+      "</p></div>";
+}
+
+function tpDefinition(topic) {
+  // Included/excluded keywords grouped the way the editor shows them.
+  const kws = topic.keywords || [];
+  const chip = (k) => '<span class="tp-kw">' + esc(k.value_raw || k.value || "") + "</span>";
+  const include = kws.filter((k) => k.mode === "include").map(chip).join("");
+  const exclude = kws.filter((k) => k.mode === "exclude").map(chip).join("");
+  const match = topic.match_mode === "all"
+    ? tpKey("matchAll", "ALL") : tpKey("matchAny", "ANY");
+  const sources = {
+    subject: tpKey("sourceSubject", "Subject"),
+    body: tpKey("sourceBody", "Body"),
+  }[topic.sources] || tpKey("sourceBoth", "Subject and body");
+  return '<div class="card tp-definition">' +
+    '<div class="tp-def-head">' +
+      '<h2 class="card-title">' + esc(topic.name || "") + "</h2>" +
+      '<div class="tp-def-actions">' +
+        '<button class="btn small" data-tp-edit="' + topic.id + '">' +
+          '<svg class="ic"><use href="#i-edit"/></svg><span>' +
+          esc(tpKey("editTopic", "Edit")) + "</span></button>" +
+        '<button class="btn btn-danger small" data-tp-delete="' + topic.id + '">' +
+          '<svg class="ic"><use href="#i-x"/></svg><span>' +
+          esc(tpKey("deleteTopic", "Delete")) + "</span></button>" +
+      "</div></div>" +
+    '<div class="tp-def-row"><span class="tp-def-label">' +
+      esc(tpKey("matching", "Matching")) + '</span><span class="tp-def-tags">' +
+      '<span class="tp-tag">' + esc(match) + "</span>" +
+      '<span class="tp-tag">' + esc(sources) + "</span></span></div>" +
+    '<div class="tp-def-row"><span class="tp-def-label">' +
+      esc(tpKey("included", "Included")) + '</span><span class="tp-def-tags">' +
+      (include || '<span class="muted">' + esc(tpKey("none", "None")) + "</span>") +
+      "</span></div>" +
+    (exclude ? '<div class="tp-def-row"><span class="tp-def-label">' +
+      esc(tpKey("excluded", "Excluded")) + '</span><span class="tp-def-tags tp-def-exclude">' +
+      exclude + "</span></div>" : "") +
+    (topic.note ? '<div class="tp-def-row"><span class="tp-def-label">' +
+      esc(tpKey("note", "Note")) + '</span><span>' + esc(topic.note) + "</span></div>" : "") +
+    "</div>";
+}
+
+function tpKpiCards(p) {
+  const k = p.kpis || {};
+  const topic = p.topic || {};
+  const scope = p.scope || {};
+  const tp = tpState();
+  // One drill-down per figure: the exact message set behind the number,
+  // carrying the topic's window so the archive needs no second exploration.
+  const base = { topic_id: topic.id };
+  const cards = [
+    { label: tpKey("kMessages", "Matching messages"), value: k.total,
+      sub: scope.include_drafts ? tpKey("draftsIncluded", "Drafts included")
+                                : tpKey("draftsExcluded", "Drafts excluded"),
+      drill: base, drillKey: "drillTopicMessages", drillParam: topic.name },
+    { label: tpKey("kIncoming", "Incoming"), value: k.incoming,
+      drill: Object.assign({ direction: "incoming" }, base),
+      drillKey: "drillTopicIncoming", drillParam: topic.name },
+    { label: tpKey("kOutgoing", "Outgoing"), value: k.outgoing,
+      drill: Object.assign({ direction: "outgoing" }, base),
+      drillKey: "drillTopicOutgoing", drillParam: topic.name },
+    { label: tpKey("kUndated", "Undated"), value: k.undated,
+      sub: tpKey("kUndatedSub", "No stored date"),
+      drill: Object.assign({ undated: true }, base),
+      drillKey: "drillTopicUndated", drillParam: topic.name },
+    { label: tpKey("kSpan", "Correspondence span"), value: anDate(k.first_date),
+      sub: tpKey("kLatest", "Latest:") + " " + anDate(k.latest_date) },
+  ];
+  tp.cardDrills = {};
+  return '<div class="an-kpis">' + cards.map((c) => {
+    // Numeric figures are grouped (and Persian-digit rendered); a
+    // pre-formatted value — the correspondence span is a localized date
+    // range already — passes through untouched, like the analytics
+    // workspace's cards.
+    const raw = c.value;
+    const value = (raw === undefined || raw === null || raw === "")
+      ? "—" : (typeof raw === "number" ? anNum(raw) : raw);
+    if (c.drill && c.value) {
+      const did = c.drillKey + ":" + topic.id;
+      tp.cardDrills[did] = c;
+      return '<div class="an-kpi clickable" data-did="' + did + '" title="' +
+        esc(tpKey("drillTitle", "Show the matching messages")) + '">' +
+        '<div class="an-kpi-label">' + esc(c.label) + "</div>" +
+        '<div class="an-kpi-value">' + value + "</div>" +
+        (c.sub ? '<div class="an-kpi-sub">' + esc(c.sub) + "</div>" : "") +
+        "</div>";
+    }
+    return '<div class="an-kpi">' +
+      '<div class="an-kpi-label">' + esc(c.label) + "</div>" +
+      '<div class="an-kpi-value">' + value + "</div>" +
+      (c.sub ? '<div class="an-kpi-sub">' + esc(c.sub) + "</div>" : "") +
+      "</div>";
+  }).join("") + "</div>";
+}
+
+function tpContactsTable(p) {
+  const rows = p.correspondents || [];
+  if (!rows.length) return "";
+  const tp = tpState();
+  const topic = p.topic || {};
+  tp.rowDrills = tp.rowDrills || {};
+  return '<div class="card tp-section-card">' +
+    '<h2 class="card-title">' + esc(tpKey("topContacts", "Top contacts of the topic")) + "</h2>" +
+    '<div class="table-wrap"><table class="table">' +
+    "<thead><tr><th>" + esc(t("contacts.name", "Name")) + "</th><th>" +
+      esc(t("contacts.email", "Email address")) + "</th><th>" +
+      esc(tpKey("messages", "Messages")) + "</th><th>" +
+      esc(tpKey("incoming", "Incoming")) + "</th><th>" +
+      esc(tpKey("outgoing", "Outgoing")) + "</th></tr></thead><tbody>" +
+    rows.map((r) => {
+      const did = "tpContact:" + topic.id + ":" + r.email;
+      tp.rowDrills[did] = Object.assign({ contact_email: r.email },
+                                        { topic_id: topic.id });
+      return '<tr data-did="' + esc(did) + '" class="clickable-row">' +
+        "<td>" + esc(r.display_name || t("contacts.noName", "(no display name)")) + "</td>" +
+        '<td dir="ltr">' + esc(r.email || "") + "</td>" +
+        "<td>" + anNum(r.messages || 0) + "</td>" +
+        "<td>" + anNum(r.incoming || 0) + "</td>" +
+        "<td>" + anNum(r.outgoing || 0) + "</td></tr>";
+    }).join("") + "</tbody></table></div></div>";
+}
+
+function tpDomainsTable(p) {
+  const rows = p.domains || [];
+  if (!rows.length) return "";
+  const tp = tpState();
+  const topic = p.topic || {};
+  const providerLabel = t("contacts.providerPublic", "Public email provider");
+  const customLabel = t("contacts.providerCustom", "Custom domain");
+  const orgLabel = t("contacts.confirmedOrg", "Organization domain (directory)");
+  tp.rowDrills = tp.rowDrills || {};
+  return '<div class="card tp-section-card">' +
+    '<h2 class="card-title">' + esc(tpKey("topDomains", "Top email domains of the topic")) + "</h2>" +
+    '<div class="table-wrap"><table class="table">' +
+    "<thead><tr><th>" + esc(t("contacts.domain", "Domain")) + "</th><th>" +
+      esc(t("contacts.domainType", "Domain type")) + "</th><th>" +
+      esc(t("contacts.uniqueCorrespondents", "Contacts")) + "</th><th>" +
+      esc(tpKey("messages", "Messages")) + "</th></tr></thead><tbody>" +
+    rows.map((r) => {
+      const type = r.is_public_provider ? providerLabel
+        : r.is_organization ? orgLabel : customLabel;
+      const did = "tpDomain:" + topic.id + ":" + r.domain;
+      tp.rowDrills[did] = Object.assign({ participant_domain: r.domain },
+                                        { topic_id: topic.id });
+      return '<tr data-did="' + esc(did) + '" class="clickable-row">' +
+        '<td dir="ltr">' + esc(r.domain || "") + "</td>" +
+        "<td>" + esc(type) + "</td>" +
+        "<td>" + anNum(r.contacts || 0) + "</td>" +
+        "<td>" + anNum(r.messages || 0) + "</td></tr>";
+    }).join("") + "</tbody></table></div></div>";
+}
+
+function tpOrgsCard(p) {
+  const orgs = p.organizations || [];
+  const tp = tpState();
+  let html = '<div class="card tp-section-card">' +
+    '<h2 class="card-title">' +
+      esc(tpKey("organizations", "Associated organizations")) + "</h2>";
+  if (!orgs.length) {
+    html += '<p class="muted">' +
+      esc(tpKey("noOrganizations",
+        "No organization of the Contacts & Organizations directory is explicitly associated with this topic's contacts or domains. A domain by itself is never an organization.")) +
+      "</p></div>";
+    return html;
+  }
+  html += '<p class="muted tp-org-note">' +
+    esc(tpKey("organizationsNote",
+      "Explicit directory associations only — never inferred. One organization appears once even when several of the topic's contacts and domains are associated with it.")) +
+    "</p>" +
+    '<div class="table-wrap"><table class="table">' +
+    "<thead><tr><th>" + esc(tpKey("organization", "Organization")) + "</th><th>" +
+      esc(tpKey("associatedContacts", "Associated contacts")) + "</th><th>" +
+      esc(tpKey("associatedDomains", "Associated domains")) + "</th></tr></thead><tbody>" +
+    orgs.map((o) =>
+      "<tr><td>" + esc(o.name || "") + "</td>" +
+      "<td>" + esc((o.contacts || []).join(", ") || "—") + "</td>" +
+      '<td dir="ltr">' + esc((o.domains || []).join(", ") || "—") + "</td></tr>"
+    ).join("") + "</tbody></table></div></div>";
+  return html;
+}
+
+function tpComparisonBlock(p) {
+  const comparison = p.comparison || {};
+  if (!comparison.enabled) return "";
+  const cur = comparison.current || {};
+  const prev = comparison.previous || {};
+  const changes = comparison.changes || {};
+  const row = (label, key) => {
+    const delta = (changes[key] || {}).delta;
+    const percent = (changes[key] || {}).percent;
+    const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
+    return "<tr><td>" + esc(label) + "</td>" +
+      "<td>" + anNum(prev[key] || 0) + "</td>" +
+      "<td>" + anNum(cur[key] || 0) + "</td>" +
+      "<td>" + (delta === undefined ? "—" : sign + anNum(Math.abs(delta))) + "</td>" +
+      "<td>" + (percent === null || percent === undefined ? "—" :
+        anPercent(percent, true)) + "</td></tr>";
+  };
+  const fmt = (period) => period && period.from
+    ? esc(period.from) + " – " + esc(period.to) : "—";
+  return '<div class="card tp-section-card tp-compare-card">' +
+    '<h2 class="card-title">' + esc(tpKey("periodComparison", "Period comparison")) + "</h2>" +
+    '<p class="muted">' +
+      esc(tpKey("comparisonCurrent", "Current period:")) + " " +
+      fmt(comparison.current_period) + " • " +
+      esc(tpKey("comparisonPrevious", "Previous period:")) + " " +
+      fmt(comparison.previous_period) + "</p>" +
+    '<div class="table-wrap"><table class="table">' +
+    "<thead><tr><th>" + esc(tpKey("metric", "Metric")) + "</th><th>" +
+      esc(tpKey("previous", "Previous")) + "</th><th>" +
+      esc(tpKey("current", "Current")) + "</th><th>" +
+      esc(tpKey("change", "Change")) + "</th><th>" +
+      esc(tpKey("percent", "Percent")) + "</th></tr></thead><tbody>" +
+    row(tpKey("messages", "Messages"), "total") +
+    row(tpKey("incoming", "Incoming"), "incoming") +
+    row(tpKey("outgoing", "Outgoing"), "outgoing") +
+    row(tpKey("correspondents", "Unique correspondents"), "correspondents") +
+    row(tpKey("domains", "Unique domains"), "domains") +
+    "</tbody></table></div></div>";
+}
+
+function tpNotes(notes) {
+  const list = notes || [];
+  if (!list.length) return "";
+  return '<div class="tp-notes">' + list.map((note) => {
+    const key = (note && note.key) || "";
+    if (key === "topics.indexPending") {
+      return '<p class="tp-note">' + icon("info") +
+        esc(tpKey("indexPendingNote",
+          "Figures cover part of the archive: {done} of {total} messages are indexed so far.")
+          .replace("{done}", anNum(note.done || 0))
+          .replace("{total}", anNum(note.total || 0))) + "</p>";
+    }
+    if (key === "topics.partialText") {
+      return '<p class="tp-note">' + icon("info") +
+        esc(tpKey("partialTextNote",
+          "{partial} message(s) carry partial text (subject- or body-only) and {empty} have no text at all; figures are computed over what exists.")
+          .replace("{partial}", anNum(note.partial || 0))
+          .replace("{empty}", anNum(note.empty || 0))) + "</p>";
+    }
+    if (key === "topics.anyMatch") {
+      return '<p class="tp-note">' + icon("info") +
+        esc(tpKey("anyMatchNote",
+          "ANY matching: a message belongs to this topic when it carries at least one included keyword.")) +
+        "</p>";
+    }
+    if (key === "topics.notAdditive") {
+      return '<p class="tp-note">' + icon("info") +
+        esc(tpKey("notAdditiveNote",
+          "Topics are not additive: one message may belong to several topics, so these totals must not be summed.")) +
+        "</p>";
+    }
+    return '<p class="tp-note">' + icon("info") +
+      esc(tpKey(key.replace(/^topics\./, ""), key)) + "</p>";
+  }).join("") + "</div>";
+}
+
+function renderTopicStats(p) {
+  const tp = tpState();
+  const host = $("tpTopicContent");
+  if (!p || !p.topic) {
+    host.innerHTML =
+      '<div class="card tp-empty">' +
+        '<h2 class="card-title">' + esc(tpKey("topicsTitle", "Topics")) + "</h2>" +
+        '<p class="muted">' + esc(tpKey("emptyHint",
+          "Create a topic to follow a subject across your archive: included and excluded keywords, subject and/or body sources, and ANY or ALL matching.")) +
+        "</p>" +
+        '<button class="btn btn-primary" id="tpEmptyNew">' +
+          '<svg class="ic"><use href="#i-plus"/></svg><span>' +
+          esc(tpKey("newTopic", "New topic")) + "</span></button>" +
+      "</div>";
+    const btn = $("tpEmptyNew");
+    if (btn) btn.addEventListener("click", () => openTopicEditor(null));
+    return;
+  }
+  host.innerHTML =
+    tpDefinition(p.topic) +
+    tpNotes(p.notes) +
+    tpKpiCards(p) +
+    '<div class="card an-chart-card an-chart-wide">' +
+      '<div class="an-chart-head"><h2 class="an-chart-title">' +
+        esc(tpKey("timelineTitle", "Topic activity")) + "</h2>" +
+      '<span class="an-chart-tools"><button class="btn btn-ghost small an-save-img" data-tp-chart="timeline"' +
+        ' data-i18n-title="analytics.saveImage" title="Save as PNG">' +
+        '<svg class="ic"><use href="#i-download"/></svg></button></span></div>' +
+      '<div id="tpChartTimeline" class="an-chart an-chart-tall"></div></div>' +
+    '<div class="tp-split">' +
+      '<div class="card an-chart-card"><div class="an-chart-head"><h2 class="an-chart-title">' +
+        esc(tpKey("directionTitle", "Direction")) + "</h2>" +
+      '<span class="an-chart-tools"><button class="btn btn-ghost small an-save-img" data-tp-chart="direction"' +
+        ' data-i18n-title="analytics.saveImage" title="Save as PNG">' +
+        '<svg class="ic"><use href="#i-download"/></svg></button></span></div>' +
+      '<div id="tpChartDirection" class="an-chart"></div></div>' +
+      tpComparisonBlock(p) +
+    "</div>" +
+    tpContactsTable(p) +
+    tpDomainsTable(p) +
+    tpOrgsCard(p);
+  renderTopicsTimeline(p);
+  renderTopicsDirection(p);
+}
+
+/* ------------------------------------------------------------------ charts */
+
+function tpChart(id) {
+  const tp = tpState();
+  const dom = $(id);
+  if (!dom || !window.echarts) return null;
+  let chart = tp.charts[id];
+  if (chart && chart.isDisposed()) { delete tp.charts[id]; chart = null; }
+  if (!chart) {
+    dom.innerHTML = "";
+    chart = window.echarts.init(dom, null, { renderer: "canvas" });
+    tp.charts[id] = chart;
+  }
+  return chart;
+}
+
+function disposeTopicsCharts() {
+  const tp = state.topics;
+  if (!tp) return;
+  for (const id of Object.keys(tp.charts)) {
+    const chart = tp.charts[id];
+    if (chart && !chart.isDisposed()) chart.dispose();
+  }
+  tp.charts = {};
+}
+
+function tpResizeCharts() {
+  const tp = state.topics;
+  if (!tp) return;
+  for (const id of Object.keys(tp.charts)) {
+    const chart = tp.charts[id];
+    if (chart && !chart.isDisposed()) chart.resize();
+  }
+}
+
+const TP_CHARTS = {
+  timeline: { id: "tpChartTimeline", name: "topic-activity" },
+  direction: { id: "tpChartDirection", name: "topic-direction" },
+};
+
+async function saveTopicsImage(key) {
+  const entry = TP_CHARTS[key];
+  const chart = entry && tpState().charts[entry.id];
+  if (!chart || chart.isDisposed()) {
+    toast("<div>" + esc(tpKey("noChart", "Nothing to save yet.")) + "</div>", "error");
+    return;
+  }
+  try {
+    const dataUrl = chart.getDataURL({ type: "png", pixelRatio: 2,
+      backgroundColor: anPalette().surface });
+    const res = await api().saveChartDataUrl(dataUrl, entry.name);
+    if (!res) return;
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("common.savedToFile", "Saved to:")) + "<br>" + esc(res.path), "success");
+  } catch (e) {
+    toast("<div>" + esc(tpKey("invalidImage", "The chart image could not be saved.")) +
+      "</div>", "error");
+  }
+}
+
+function renderTopicsTimeline(p) {
+  const chart = tpChart("tpChartTimeline");
+  if (!chart) return;
+  const activity = p.activity || {};
+  const rows = activity.rows || [];
+  const g = p.granularity || "month";
+  const includeDrafts = !!((p.scope || {}).include_drafts);
+  if (!rows.length) {
+    chart.clear();
+    chart.setOption({
+      textStyle: { fontFamily: AN_FONT },
+      title: { text: tpKey("noActivity", "No dated messages in this topic"),
+        left: "center", top: "middle", textStyle: { color: anPalette().muted,
+        fontFamily: AN_FONT, fontSize: 13, fontWeight: "normal" } },
+    });
+    return;
+  }
+  const pal = anPalette();
+  const names = {
+    incoming: tpKey("incoming", "Incoming"),
+    outgoing: tpKey("outgoing", "Outgoing"),
+    draft: tpKey("drafts", "Drafts"),
+  };
+  const zoom = rows.length > 30;
+  const topic = p.topic || {};
+  chart.setOption({
+    color: [pal.primary, pal.success, pal.warning],
+    textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
+    tooltip: Object.assign({ trigger: "axis",
+      formatter: (params) => {
+        const row = rows[params[0].dataIndex];
+        if (!row) return "";
+        const lines = ['<div style="font-weight:700;margin-bottom:4px">' +
+          esc(bucketLabel(row.bucket, g)) + "</div>"];
+        lines.push(names.incoming + ": " + anNum(row.incoming));
+        lines.push(names.outgoing + ": " + anNum(row.outgoing));
+        if (includeDrafts) lines.push(names.draft + ": " + anNum(row.drafts || 0));
+        lines.push("<b>" + tpKey("total", "Total") + ": " + anNum(row.total) + "</b>");
+        return lines.join("<br>");
+      } }, anTooltip(pal)),
+    legend: { data: includeDrafts ? [names.incoming, names.outgoing, names.draft]
+                               : [names.incoming, names.outgoing],
+      top: 0, right: 6, itemWidth: 11, itemHeight: 11,
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    grid: { left: 12, right: 16, top: 30, bottom: zoom ? 42 : 14, containLabel: true },
+    xAxis: { type: "category", data: rows.map((r) => bucketLabel(r.bucket, g)),
+      axisLabel: Object.assign({ hideOverlap: true }, anAxisLabel(pal)),
+      axisLine: { lineStyle: { color: pal.border } }, axisTick: { show: false } },
+    yAxis: { type: "value", axisLabel: Object.assign({}, anAxisLabel(pal),
+        { formatter: anAxisNum }),
+      splitLine: { lineStyle: { color: pal.border } } },
+    dataZoom: zoom ? [{
+      type: "slider", bottom: 8, height: 16, start: 0, end: 100,
+      borderColor: pal.border, fillerColor: pal.primary + "33",
+      handleStyle: { color: pal.primary }, moveHandleSize: 14,
+      labelFormatter: (value) => bucketLabel(rows[value] ? rows[value].bucket : "", g),
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 10 },
+    }] : [],
+    series: [
+      { name: names.incoming, type: "bar", stack: "tp", barMaxWidth: 34,
+        emphasis: { focus: "series" },
+        itemStyle: { color: pal.primary, borderRadius: zoom ? 0 : [3, 3, 0, 0] },
+        data: rows.map((r) => r.incoming) },
+      { name: names.outgoing, type: "bar", stack: "tp", barMaxWidth: 34,
+        emphasis: { focus: "series" },
+        itemStyle: { color: pal.success, borderRadius: zoom ? 0 : [3, 3, 0, 0] },
+        data: rows.map((r) => r.outgoing) },
+      ...(includeDrafts ? [{
+        name: names.draft, type: "bar", stack: "tp", barMaxWidth: 34,
+        emphasis: { focus: "series" }, itemStyle: { color: pal.warning },
+        data: rows.map((r) => r.drafts || 0) }] : []),
+    ],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const row = rows[params.dataIndex];
+    if (!row) return;
+    const fromTo = bucketRange(row.bucket, g);
+    topicsDrill({ topic_id: topic.id, date_from: fromTo[0], date_to: fromTo[1] },
+      "drillTopicBucket", bucketLabel(row.bucket, g));
+  });
+}
+
+function renderTopicsDirection(p) {
+  const chart = tpChart("tpChartDirection");
+  if (!chart) return;
+  const k = p.kpis || {};
+  const rows = [
+    { key: "incoming", label: tpKey("incoming", "Incoming"), value: k.incoming || 0 },
+    { key: "outgoing", label: tpKey("outgoing", "Outgoing"), value: k.outgoing || 0 },
+    { key: "draft", label: tpKey("drafts", "Drafts"), value: k.drafts || 0 },
+  ].filter((r) => r.value > 0);
+  if (!rows.length) {
+    chart.clear();
+    chart.setOption({
+      textStyle: { fontFamily: AN_FONT },
+      title: { text: tpKey("noMessages", "No messages"),
+        left: "center", top: "middle", textStyle: { color: anPalette().muted,
+        fontFamily: AN_FONT, fontSize: 13, fontWeight: "normal" } },
+    });
+    return;
+  }
+  const pal = anPalette();
+  const colors = { incoming: pal.primary, outgoing: pal.success, draft: pal.warning };
+  const topic = p.topic || {};
+  const total = (k.total || 0);
+  chart.setOption({
+    textStyle: { fontFamily: AN_FONT, color: pal.text },
+    tooltip: Object.assign({ trigger: "item",
+      formatter: (params) =>
+        "<div>" + esc(params.name) + ": " + anNum(params.value) +
+        " (" + anPercent(total ? 100.0 * params.value / total : 0) + ")</div>" },
+      anTooltip(pal)),
+    legend: { bottom: 0, icon: "circle",
+      textStyle: { color: pal.muted, fontFamily: AN_FONT, fontSize: 11.5 } },
+    series: [{
+      type: "pie", radius: ["42%", "68%"], center: ["50%", "44%"],
+      avoidLabelOverlap: true,
+      itemStyle: { borderColor: pal.surface, borderWidth: 2 },
+      label: { color: pal.text, fontFamily: AN_FONT, fontSize: 11.5 },
+      data: rows.map((r) => ({
+        name: r.label, value: r.value, itemStyle: { color: colors[r.key] },
+      })),
+    }],
+  }, true);
+  chart.off("click");
+  chart.on("click", (params) => {
+    const row = rows.find((r) => r.label === params.name);
+    if (!row) return;
+    topicsDrill({ topic_id: topic.id, direction: row.key },
+      "drillTopicDirection", topic.name || "");
+  });
+}
+
+/* ------------------------------------------------------------------- drill */
+
+// A drill-down from this workspace takes over the archive message list with
+// the exact message set behind one figure (the topic's statistics, a
+// timeline bucket, a contact or domain row), carrying the topic's window so
+// the archive needs no second exploration. The shared drill bar states where
+// it came from and returns here.
+function topicsDrill(extra, labelKey, labelParam) {
+  const tp = tpState();
+  const p = tp.payload || {};
+  const scope = (tp.tab === "terms" ? (tp.terms || {}) : p).scope || {};
+  const filters = {};
+  if (scope.date_from) filters.date_from = scope.date_from;
+  if (scope.date_to) filters.date_to = scope.date_to;
+  if (scope.direction && scope.direction !== "both") filters.direction = scope.direction;
+  if (!scope.include_drafts) filters.exclude_drafts = true;
+  Object.keys(extra || {}).forEach((k) => { filters[k] = extra[k]; });
+  const an = anState();
+  an.drill = { filters, labelKey, labelParam: labelParam || "", back: "topics" };
+  resetArchiveControls();
+  show("archive");
+  loadFolders();
+  loadMessages();
+  renderDetailEmpty();
+  renderDrillBar();
+}
+
+/* ------------------------------------------------------- word & phrase frequency */
+
+async function loadTopicsTerms() {
+  const tp = tpState();
+  if (!activeAccount()) { renderTopicTerms(null); return; }
+  const seq = ++tp.seq;
+  let res = null;
+  try {
+    res = await api().topicsTerms(JSON.stringify(tpOptions()));
+  } catch (e) { res = { error_key: "topics.failed" }; }
+  if (seq !== tp.seq) return;
+  if (!res || res.error_key) { if (res) reportError(res); renderTopicTerms(null); return; }
+  tp.terms = res;
+  if (state.view === "topics" && tp.tab === "terms") renderTopicTerms(res);
+}
+
+function tpTermRows(rows) {
+  const tp = tpState();
+  if (!rows || !rows.length) {
+    return '<p class="muted tp-term-empty">' +
+      esc(tpKey("noTerms", "No indexed terms in this period.")) + "</p>";
+  }
+  tp.rowDrills = tp.rowDrills || {};
+  return '<table class="table tp-term-table"><tbody>' +
+    rows.map((r) => {
+      const did = "tpTerm:" + r.term;
+      tp.rowDrills[did] = { topic_term: r.term };
+      return '<tr data-did="' + esc(did) + '" class="clickable-row" title="' +
+        esc(tpKey("termDrillTitle", "Show the messages carrying this term")) + '">' +
+        '<td class="tp-term" dir="auto">' + esc(r.term) + "</td>" +
+        '<td class="tp-num">' + anNum(r.occurrences) + "</td>" +
+        '<td class="tp-num tp-num-msgs">' + anNum(r.messages) + "</td></tr>";
+    }).join("") + "</tbody></table>";
+}
+
+function renderTopicTerms(p) {
+  if (!p) {
+    ["tpWords", "tpBigrams", "tpTrigrams"].forEach((id) => { $(id).innerHTML = ""; });
+    $("tpTermsNote").innerHTML = "";
+    return;
+  }
+  $("tpWords").innerHTML = tpTermRows(p.words);
+  $("tpBigrams").innerHTML = tpTermRows(p.bigrams);
+  $("tpTrigrams").innerHTML = tpTermRows(p.trigrams);
+  const legend = '<span class="tp-legend">' +
+    '<span class="tp-legend-item">' + esc(tpKey("occurrences", "Occurrences")) +
+      ' <b>' + esc(tpKey("occurrencesLegend", "every occurrence counted")) + "</b></span>" +
+    '<span class="tp-legend-item">' + esc(tpKey("uniqueMessages", "Messages")) +
+      ' <b>' + esc(tpKey("uniqueMessagesLegend", "unique messages carrying the term")) +
+      "</b></span></span>";
+  $("tpTermsNote").innerHTML = legend + tpNotes(p.notes);
+}
+
+/* ------------------------------------------------------------------ compare */
+
+function renderComparePick() {
+  const tp = tpState();
+  const topics = tp.topics || [];
+  const host = $("tpComparePick");
+  if (!topics.length) {
+    host.innerHTML = '<p class="muted">' +
+      esc(tpKey("noTopicsCompare", "Create at least one topic first.")) + "</p>";
+    return;
+  }
+  host.innerHTML = topics.map((t) =>
+    '<label class="tp-compare-item">' +
+      '<input type="checkbox" data-tp-compare="' + t.id + '"' +
+      (tp.comparePick[t.id] ? " checked" : "") + ">" +
+      "<span>" + esc(t.name) + ' <small class="muted">(' +
+      anNum(t.messages || 0) + ")</small></span></label>").join("");
+}
+
+async function runTopicsCompare() {
+  const tp = tpState();
+  if (!activeAccount()) return;
+  const ids = Object.keys(tp.comparePick || {})
+    .filter((k) => tp.comparePick[k])
+    .map((k) => Number(k));
+  if (ids.length < 2) {
+    infoModal(tpKey("compare", "Compare"),
+      tpKey("compareNeedTwo", "Select at least two topics to compare them."));
+    return;
+  }
+  const seq = ++tp.seq;
+  $("tpCompareContent").innerHTML = '<div class="card tp-loading"><p class="muted">' +
+    esc(tpKey("comparing", "Comparing the selected topics…")) + "</p></div>";
+  const options = Object.assign({ topic_ids: ids }, tpOptions());
+  let res = null;
+  try {
+    res = await api().topicsCompare(JSON.stringify(options));
+  } catch (e) { res = { error_key: "topics.failed" }; }
+  if (seq !== tp.seq) return;
+  if (!res || res.error_key) { if (res) reportError(res); $("tpCompareContent").innerHTML = ""; return; }
+  tp.compare = res;
+  if (state.view === "topics" && tp.tab === "compare") renderTopicsCompare(res);
+}
+
+function renderTopicsCompare(p) {
+  const tp = tpState();
+  const topics = p.topics || [];
+  const overlaps = p.overlaps || [];
+  if (!topics.length) { $("tpCompareContent").innerHTML = ""; return; }
+  tp.rowDrills = tp.rowDrills || {};
+  const totals = '<div class="card tp-section-card">' +
+    '<h2 class="card-title">' + esc(tpKey("topicTotals", "Topic totals")) + "</h2>" +
+    '<div class="table-wrap"><table class="table">' +
+    "<thead><tr><th>" + esc(tpKey("topic", "Topic")) + "</th><th>" +
+      esc(tpKey("messages", "Messages")) + "</th><th>" +
+      esc(tpKey("incoming", "Incoming")) + "</th><th>" +
+      esc(tpKey("outgoing", "Outgoing")) + "</th><th>" +
+      esc(tpKey("firstMessage", "First message")) + "</th><th>" +
+      esc(tpKey("latestMessage", "Latest message")) + "</th></tr></thead><tbody>" +
+    topics.map((t) => {
+      const did = "tpCompare:" + t.topic_id;
+      tp.rowDrills[did] = { topic_id: t.topic_id };
+      return '<tr data-did="' + esc(did) + '" class="clickable-row">' +
+        "<td>" + esc(t.topic_name || "") + "</td>" +
+        "<td>" + anNum(t.total || 0) + "</td>" +
+        "<td>" + anNum(t.incoming || 0) + "</td>" +
+        "<td>" + anNum(t.outgoing || 0) + "</td>" +
+        "<td>" + esc(anDate(t.first_date)) + "</td>" +
+        "<td>" + esc(anDate(t.latest_date)) + "</td></tr>";
+    }).join("") + "</tbody></table></div></div>";
+  const overlap = !overlaps.length ? "" :
+    '<div class="card tp-section-card">' +
+      '<h2 class="card-title">' + esc(tpKey("exactOverlap", "Exact overlap")) + "</h2>" +
+      '<p class="muted">' + esc(tpKey("overlapNote",
+        "Messages counted in both topics. Overlapping topics are not additive: the shared messages must not be added to any combined total.")) +
+      "</p>" +
+      '<div class="table-wrap"><table class="table">' +
+      "<thead><tr><th>" + esc(tpKey("topicA", "Topic A")) + "</th><th>" +
+        esc(tpKey("topicB", "Topic B")) + "</th><th>" +
+        esc(tpKey("shared", "Shared messages")) + "</th></tr></thead><tbody>" +
+      overlaps.map((o) => {
+        const did = "tpOverlap:" + o.a + ":" + o.b;
+        tp.rowDrills[did] = { topic_ids_both: [o.a, o.b] };
+        return '<tr data-did="' + esc(did) + '" class="clickable-row" title="' +
+          esc(tpKey("overlapDrillTitle", "Show the messages shared by both topics")) + '">' +
+          "<td>" + esc(o.a_name || "") + "</td>" +
+          "<td>" + esc(o.b_name || "") + "</td>" +
+          "<td>" + anNum(o.messages || 0) + "</td></tr>";
+      }).join("") + "</tbody></table></div></div>";
+  $("tpCompareContent").innerHTML =
+    tpNotes(p.notes) + totals + overlap;
+}
+
+/* ------------------------------------------------------------------ editor */
+
+// One topic definition editor: name, ANY/ALL matching, subject/body/both
+// sources, an optional note, and the included/excluded keywords and phrases
+// (one per line; a multi-word line is stored as a phrase). The term index is
+// definition-independent, so saving never re-indexes anything.
+function openTopicEditor(topic) {
+  const isNew = !topic || !topic.id;
+  const name = topic ? (topic.name || "") : "";
+  const note = topic ? (topic.note || "") : "";
+  const matchMode = topic ? (topic.match_mode || "any") : "any";
+  const sources = topic ? (topic.sources || "both") : "both";
+  const kws = topic ? (topic.keywords || []) : [];
+  const include = kws.filter((k) => k.mode === "include")
+    .map((k) => k.value_raw || k.value || "").join("\n");
+  const exclude = kws.filter((k) => k.mode === "exclude")
+    .map((k) => k.value_raw || k.value || "").join("\n");
+  const titleKey = isNew ? "editorTitleNew" : "editorTitleEdit";
+  showModal(tpKey(titleKey, isNew ? "New topic" : "Edit topic"),
+    '<div class="org-editor tp-editor">' +
+      '<label class="field"><span>' + esc(tpKey("topicsName", "Name")) + "</span>" +
+        '<input type="text" id="tpEdName" class="select" value="' + esc(name) +
+        '" placeholder="' + esc(tpKey("namePlaceholder", "e.g. Product launch")) + '"></label>' +
+      '<div class="tp-editor-row">' +
+        '<label class="field"><span>' + esc(tpKey("matching", "Matching")) + "</span>" +
+          '<select id="tpEdMatch" class="select">' +
+            '<option value="any"' + (matchMode === "any" ? " selected" : "") + ">" +
+              esc(tpKey("matchAny", "ANY — at least one included keyword")) + "</option>" +
+            '<option value="all"' + (matchMode === "all" ? " selected" : "") + ">" +
+              esc(tpKey("matchAll", "ALL — every included keyword")) + "</option>" +
+          "</select></label>" +
+        '<label class="field"><span>' + esc(tpKey("sources", "Sources")) + "</span>" +
+          '<select id="tpEdSources" class="select">' +
+            '<option value="both"' + (sources === "both" ? " selected" : "") + ">" +
+              esc(tpKey("sourceBoth", "Subject and body")) + "</option>" +
+            '<option value="subject"' + (sources === "subject" ? " selected" : "") + ">" +
+              esc(tpKey("sourceSubject", "Subject only")) + "</option>" +
+            '<option value="body"' + (sources === "body" ? " selected" : "") + ">" +
+              esc(tpKey("sourceBody", "Body only")) + "</option>" +
+          "</select></label>" +
+      "</div>" +
+      '<label class="field"><span>' + esc(tpKey("includedKeywords", "Included keywords and phrases")) + "</span>" +
+        '<textarea id="tpEdInclude" class="select tp-textarea" rows="3"' +
+          ' placeholder="' + esc(tpKey("keywordsPlaceholder", "One keyword or phrase per line")) +
+          '">' + esc(include) + "</textarea></label>" +
+      '<label class="field"><span>' + esc(tpKey("excludedKeywords", "Excluded keywords and phrases")) + "</span>" +
+        '<textarea id="tpEdExclude" class="select tp-textarea" rows="3"' +
+          ' placeholder="' + esc(tpKey("keywordsPlaceholder", "One keyword or phrase per line")) +
+          '">' + esc(exclude) + "</textarea></label>" +
+      '<label class="field"><span>' + esc(tpKey("note", "Note (optional)")) + "</span>" +
+        '<input type="text" id="tpEdNote" class="select" value="' + esc(note) + '"></label>' +
+      '<div id="tpEdError" class="form-error hidden"></div>' +
+      '<p class="form-note">' + esc(tpKey("editorNote",
+        "A topic matches messages by the indexed words and phrases of its keywords (one term per line; two or three words form a phrase). Longer phrases are not indexed and cannot match. Keywords match verbatim — the stopword list that shapes the frequency rankings never alters a topic definition. A topic is a local research lens over your own archive, never a statement about a market, a demand, a sentiment or an intent.")) +
+      "</p>" +
+    "</div>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: !isNew },
+      isNew
+        ? { label: tpKey("create", "Create"), primary: true, keepOpen: true,
+            onClick: async () => { await tpEditorSave(null); } }
+        : { label: t("common.save", "Save"), primary: true, keepOpen: true,
+            onClick: async () => { await tpEditorSave(topic.id); } },
+    ].concat(!isNew ? [
+      { label: t("common.delete", "Delete"), danger: true, onClick: () =>
+        confirmDeleteTopic(topic) },
+    ] : []),
+  );
+}
+
+function tpEditorLines(id) {
+  return $(id).value.split("\n").map((l) => l.trim())
+    .filter((l) => l.length > 0);
+}
+
+async function tpEditorSave(topicId) {
+  const payload = {
+    name: $("tpEdName").value.trim(),
+    match: $("tpEdMatch").value,
+    sources: $("tpEdSources").value,
+    include: tpEditorLines("tpEdInclude"),
+    exclude: tpEditorLines("tpEdExclude"),
+    note: $("tpEdNote").value.trim(),
+  };
+  const err = $("tpEdError");
+  const fail = (res) => {
+    const text = res && res.error_key ? t(res.error_key, res.error_key)
+      : (res && res.error) || t("common.error", "Error");
+    err.textContent = text;
+    err.classList.remove("hidden");
+  };
+  let res = null;
+  try {
+    res = topicId == null
+      ? await api().topicCreate(JSON.stringify(payload))
+      : await api().topicUpdate(JSON.stringify(Object.assign({ id: topicId }, payload)));
+  } catch (e) { res = { error: String(e) }; }
+  if (!res) return;
+  if (res.error_key) { fail(res); return; }
+  if (res.ok === false) { fail(res); return; }
+  hideModal();
+  const tp = tpState();
+  tp.stale = true;
+  await loadTopicsList();
+  // Open the created topic (or stay on the edited one) to show the result.
+  const target = topicId == null ? res.id : topicId;
+  if (target) {
+    tp.tab = "topics";
+    syncTopicsToolbar();
+    $("tpPaneTopics").classList.remove("hidden");
+    $("tpPaneTerms").classList.add("hidden");
+    $("tpPaneCompare").classList.add("hidden");
+    loadTopicStats(target);
+  }
+}
+
+function confirmDeleteTopic(topic) {
+  if (!topic || !topic.id) return;
+  showModal(t("common.delete", "Delete"),
+    '<p>' + esc(tpKey("deleteConfirm",
+      "Delete this topic and only its keyword definitions? The term index, every archived message, every contact and every attachment record stays exactly where it is.")) +
+      "</p>",
+    [
+      { label: t("common.cancel", "Cancel"), primary: true },
+      { label: t("common.delete", "Delete"), danger: true, onClick: async () => {
+        const res = await api().topicDelete(JSON.stringify({ id: topic.id }));
+        if (res && res.error_key) { reportError(res); return; }
+        if (res && res.ok === false) { reportError(res); return; }
+        const tp = tpState();
+        if (tp.current === topic.id) { tp.current = null; tp.payload = null; }
+        tp.stale = true;
+        loadTopicsList();
+      } },
+    ]);
+}
+
+/* ------------------------------------------------------------ index extraction */
+
+// The term index is built by one resumable background pass over the archived
+// text. The panel states coverage honestly: pending messages, partial text
+// (subject- or body-only) and messages with no text at all are reported
+// apart, so no figure is ever presented as full-coverage silently.
+function renderTopicsStatus(s) {
+  const host = $("tpIndexStatus");
+  if (!host) return;
+  const coverage = (s && s.coverage) || {};
+  const pending = (s && s.pending) || 0;
+  const total = coverage.total || 0;
+  const running = !!(s && s.running);
+  const parts = [];
+  if (running) {
+    const pct = Math.max(0, Math.min(100, Number(s.percent || 0)));
+    parts.push('<div class="tp-index-running">' +
+      '<div class="progress-track"><div class="progress-fill" style="width:' +
+      pct + '%"></div></div>' +
+      '<span class="progress-count">' +
+      esc(tpKey("indexProgress", "{done} of {total} messages indexed ({pct}%)")
+        .replace("{done}", anNum(s.done || 0))
+        .replace("{total}", anNum(s.total || total))
+        .replace("{pct}", anNum(pct))) + "</span>" +
+      '<button class="btn btn-danger small" id="tpIndexCancel">' +
+        '<svg class="ic"><use href="#i-x"/></svg><span>' +
+        esc(tpKey("indexCancel", "Cancel")) + "</span></button>" +
+      "</div>");
+  } else if (pending > 0) {
+    parts.push('<div class="tp-index-pending">' +
+      icon("info") +
+      "<span>" + esc(tpKey("indexPending", "{pending} of {total} messages are not indexed yet — figures cover only the indexed part.")
+        .replace("{pending}", anNum(pending))
+        .replace("{total}", anNum(total))) + "</span>" +
+      '<button class="btn btn-primary small" id="tpIndexRun">' +
+        '<svg class="ic"><use href="#i-mail"/></svg><span>' +
+        esc(tpKey("indexRun", "Build the term index")) + "</span></button>" +
+      "</div>");
+  }
+  const partial = coverage.partial || 0;
+  const emptyText = coverage.empty_text || 0;
+  if (!running && total && (partial || emptyText)) {
+    parts.push('<p class="tp-index-note muted">' +
+      esc(tpKey("coverageNote", "{full} message(s) fully indexed, {partial} with partial text (subject- or body-only), {empty} with no text at all.")
+        .replace("{full}", anNum(coverage.full_text || 0))
+        .replace("{partial}", anNum(partial))
+        .replace("{empty}", anNum(emptyText))) + "</p>");
+  }
+  if (!running && pending === 0 && total && !partial && !emptyText) {
+    parts.push('<p class="tp-index-note muted">' +
+      esc(tpKey("indexComplete", "Term index complete: every archived message is indexed.")) +
+      "</p>");
+  }
+  host.innerHTML = parts.join("");
+  const run = $("tpIndexRun");
+  if (run) run.addEventListener("click", tpIndexRun);
+  const cancel = $("tpIndexCancel");
+  if (cancel) cancel.addEventListener("click", tpIndexCancel);
+}
+
+let topicsPollErrorShown = false;
+async function pollTopicsStatus() {
+  const tp = tpState();
+  if (tp.poll) clearTimeout(tp.poll);
+  if (state.view !== "topics") { tp.poll = null; return; }
+  let s = null;
+  try {
+    s = await api().topicsStatus();
+  } catch (e) { s = null; }
+  if (!s || s.error_key) {
+    if (s && s.error_key && !topicsPollErrorShown) {
+      reportError(s, { toast: true });
+      topicsPollErrorShown = true;
+    }
+    tp.poll = setTimeout(pollTopicsStatus, 3000);
+    return;
+  }
+  topicsPollErrorShown = false;
+  const wasRunning = tp.extract && tp.extract.running;
+  tp.extract = s;
+  renderTopicsStatus(s);
+  if (s.running) {
+    tp.poll = setTimeout(pollTopicsStatus, 700);
+    return;
+  }
+  tp.poll = null;
+  // A run that just ended changed the coverage: reload the open tab so the
+  // figures stop being withheld (or labeled partial) exactly as the index
+  // now stands.
+  if (wasRunning) {
+    if (tp.tab === "terms") loadTopicsTerms();
+    else if (tp.tab === "compare" && tp.compare) runTopicsCompare();
+    else if (tp.current) loadTopicStats(tp.current);
+  }
+}
+
+async function tpIndexRun() {
+  const res = await api().topicsExtract();
+  if (!res || res.error_key) { if (res) reportError(res); return; }
+  pollTopicsStatus();
+}
+
+function tpIndexCancel() {
+  api().topicsCancel();
+}
+
+/* ------------------------------------------------------------- export */
+
+async function onTopicsExport() {
+  if (state.busy) return;
+  const account = activeAccount();
+  if (!account) { errorModal({ error_key: "accounts.none" }); return; }
+  const tp = tpState();
+  const ids = (tp.topics || []).map((x) => x.id);
+  if (!ids.length) return;
+  state.busy = true;
+  try {
+    const options = Object.assign({ topic_ids: ids, lang: state.lang }, tpOptions());
+    const res = await api().topicsExport(JSON.stringify(options));
+    if (!res) return;                     // the save dialog was cancelled
+    if (res.error_key || res.error) { reportError(res); return; }
+    toast(esc(t("export.created", "Report created.")) + "<br>" + esc(res.path), "success");
+  } finally { state.busy = false; }
+}
+
+/* ------------------------------------------------------------- bindings */
+
+function bindTopics() {
+  // Workspace tabs: the terms and compare panes load on demand, the topics
+  // pane follows the open topic.
+  document.querySelectorAll("[data-tp-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tp = tpState();
+      tp.tab = btn.getAttribute("data-tp-tab");
+      syncTopicsToolbar();
+      $("tpPaneTopics").classList.toggle("hidden", tp.tab !== "topics");
+      $("tpPaneTerms").classList.toggle("hidden", tp.tab !== "terms");
+      $("tpPaneCompare").classList.toggle("hidden", tp.tab !== "compare");
+      if (tp.tab === "terms") { tp.seq++; loadTopicsTerms(); }
+      else if (tp.tab === "compare") { renderComparePick(); if (tp.compare) renderTopicsCompare(tp.compare); }
+      else if (tp.current) { tp.seq++; loadTopicStats(tp.current); }
+    });
+  });
+  // Scope toolbar: a change rebuilds the open tab's figures.
+  $("tpRange").addEventListener("change", () => {
+    const tp = tpState();
+    tp.range = $("tpRange").value;
+    syncTopicsToolbar();
+    tp.seq++;
+    if (tp.tab === "terms") loadTopicsTerms();
+    else if (tp.current) loadTopicStats(tp.current);
+  });
+  ["tpDateFrom", "tpDateTo"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      const tp = tpState();
+      tp.dateFrom = $("tpDateFrom").value;
+      tp.dateTo = $("tpDateTo").value;
+      syncTopicsToolbar();
+      tp.seq++;
+      if (tp.tab === "terms") loadTopicsTerms();
+      else if (tp.current) loadTopicStats(tp.current);
+    });
+  });
+  $("tpDirection").addEventListener("change", () => {
+    const tp = tpState();
+    tp.direction = $("tpDirection").value;
+    tp.seq++;
+    if (tp.tab === "terms") loadTopicsTerms();
+    else if (tp.current) loadTopicStats(tp.current);
+  });
+  $("tpDrafts").addEventListener("change", () => {
+    const tp = tpState();
+    tp.includeDrafts = $("tpDrafts").checked;
+    tp.seq++;
+    if (tp.tab === "terms") loadTopicsTerms();
+    else if (tp.current) loadTopicStats(tp.current);
+  });
+  $("tpNew").addEventListener("click", () => openTopicEditor(null));
+  $("tpExport").addEventListener("click", onTopicsExport);
+  $("tpCompareRun").addEventListener("click", runTopicsCompare);
+  // Topic bar (delegated: chips are re-rendered on every list load).
+  $("tpTopicBar").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-tp-topic]");
+    if (chip) {
+      const tp = tpState();
+      tp.seq++;
+      loadTopicStats(Number(chip.getAttribute("data-tp-topic")));
+      return;
+    }
+    if (e.target.closest("#tpChipAdd")) openTopicEditor(null);
+  });
+  // Terms pane rows (delegated: rows are re-rendered on every load).
+  ["tpWords", "tpBigrams", "tpTrigrams"].forEach((id) => {
+    $(id).addEventListener("click", (e) => {
+      const row = e.target.closest("[data-did]");
+      if (!row) return;
+      const drill = (tpState().rowDrills || {})[row.getAttribute("data-did")];
+      if (drill) topicsDrill(drill, "drillTopicTerm", drill.topic_term || "");
+    });
+  });
+  // Compare pane.
+  $("tpComparePick").addEventListener("change", (e) => {
+    const box = e.target.closest("[data-tp-compare]");
+    if (!box) return;
+    const tp = tpState();
+    tp.comparePick[box.getAttribute("data-tp-compare")] = box.checked;
+  });
+  $("tpCompareContent").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-did]");
+    if (!row) return;
+    const drill = (tpState().rowDrills || {})[row.getAttribute("data-did")];
+    if (!drill) return;
+    if (drill.topic_ids_both) {
+      // The overlap of two topics: the exact intersection, drilled server-side.
+      topicsDrill({ topic_ids_both: drill.topic_ids_both },
+        "drillTopicOverlap", "");
+      return;
+    }
+    topicsDrill(drill, "drillTopicMessages", "");
+  });
+  // Topic stats content: KPI cards, rows, editor buttons and chart image
+  // buttons (delegated: the pane is re-rendered on every load).
+  $("tpTopicContent").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-did]");
+    if (card) {
+      const tp = tpState();
+      const drill = (tp.cardDrills || {})[card.getAttribute("data-did")] ||
+        (tp.rowDrills || {})[card.getAttribute("data-did")];
+      if (drill) {
+        topicsDrill(drill.drill || drill, drill.drillKey || "drillTopicMessages",
+          drill.drillParam || "");
+        return;
+      }
+    }
+    const chartBtn = e.target.closest("[data-tp-chart]");
+    if (chartBtn) { saveTopicsImage(chartBtn.getAttribute("data-tp-chart")); return; }
+    const edit = e.target.closest("[data-tp-edit]");
+    if (edit) { openTopicEditor(tpState().payload && tpState().payload.topic); return; }
+    const del = e.target.closest("[data-tp-delete]");
+    if (del) { confirmDeleteTopic(tpState().payload && tpState().payload.topic); }
+  });
+  window.addEventListener("resize", () => {
+    if (state.view === "topics") tpResizeCharts();
+  });
+}
+
 /* -------------------------------------------------------------------- exit */
 
 function requestExit() {
@@ -8665,6 +9961,7 @@ function bindOnce() {
   $("navArchive").addEventListener("click", goArchive);
   $("navAnalytics").addEventListener("click", goAnalytics);
   $("navContacts").addEventListener("click", goContacts);
+  $("navTopics").addEventListener("click", goTopics);
   $("navSync").addEventListener("click", () => { show("sync"); renderSyncScreen(); });
   $("navHealth").addEventListener("click", goHealth);
   $("navSettings").addEventListener("click", () => { show("settings"); loadSettingsForms(); });
@@ -8703,6 +10000,7 @@ function bindOnce() {
   bindSearchAndFilters();
   bindAnalytics();
   bindContacts();
+  bindTopics();
 }
 
 async function chooseLanguage(lang) {

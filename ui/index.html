@@ -84,6 +84,10 @@
             <svg class="ic"><use href="#i-user"/></svg>
             <span data-i18n="nav.contacts">Contacts &amp; Organizations</span>
           </button>
+          <button class="sidebar-link nav-item" id="navTopics">
+            <svg class="ic"><use href="#i-chart"/></svg>
+            <span data-i18n="nav.topics">Topic &amp; Market Insights</span>
+          </button>
           <button class="sidebar-link nav-item" id="navHealth">
             <svg class="ic"><use href="#i-shield"/></svg>
             <span data-i18n="nav.health">Archive Health</span>
@@ -779,6 +783,103 @@
                     <div id="coAttachments"></div>
                   </section>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Topic & Market Insights workspace: word and phrase frequency
+               over the archive, user-defined topics (included/excluded
+               keywords, ANY/ALL, subject/body/both), per-topic statistics,
+               comparison with exact overlap, drill-down and export. All
+               figures are computed locally from the per-message term
+               index; nothing is a claim about a market, demand,
+               sentiment or intent. -->
+          <section id="screenTopics" class="topics-view hidden">
+            <div class="topics-wrap">
+              <!-- Toolbar: workspace tabs, period window, direction, drafts,
+                   new topic and export. -->
+              <div class="card topics-toolbar">
+                <div class="co-toolbar-row">
+                  <div class="co-entity-tabs" role="tablist" aria-label="topics.tabs">
+                    <button type="button" class="co-tab active" data-tp-tab="topics" role="tab"
+                            data-i18n="topics.tabTopics">Topics</button>
+                    <button type="button" class="co-tab" data-tp-tab="terms" role="tab"
+                            data-i18n="topics.tabTerms">Word &amp; Phrase Frequency</button>
+                    <button type="button" class="co-tab" data-tp-tab="compare" role="tab"
+                            data-i18n="topics.tabCompare">Compare</button>
+                  </div>
+                  <label class="filter-field"><span data-i18n="analytics.range">Range</span>
+                    <select id="tpRange" class="select">
+                      <option value="all" data-i18n="analytics.rangeAll">All time</option>
+                      <option value="30d" data-i18n="analytics.range30">Last 30 days</option>
+                      <option value="year" data-i18n="analytics.rangeYear">Last 12 months</option>
+                      <option value="custom" data-i18n="analytics.rangeCustom">Custom range</option>
+                    </select></label>
+                  <label class="filter-field tp-date-field"><span data-i18n="analytics.from">From</span>
+                    <input type="date" id="tpDateFrom" class="select"></label>
+                  <label class="filter-field tp-date-field"><span data-i18n="analytics.to">To</span>
+                    <input type="date" id="tpDateTo" class="select"></label>
+                  <label class="filter-field"><span data-i18n="analytics.direction">Direction</span>
+                    <select id="tpDirection" class="select">
+                      <option value="both" data-i18n="analytics.dirBoth">Incoming and outgoing</option>
+                      <option value="incoming" data-i18n="analytics.dirIncoming">Incoming only</option>
+                      <option value="outgoing" data-i18n="analytics.dirOutgoing">Outgoing only</option>
+                    </select></label>
+                  <label class="filter-field tp-check-field" data-i18n-title="analytics.draftsTitle"
+                         title="Include draft messages">
+                    <input type="checkbox" id="tpDrafts">
+                    <span data-i18n="analytics.drafts">Include drafts</span></label>
+                  <div class="filter-actions co-toolbar-actions">
+                    <button class="btn small" id="tpNew">
+                      <svg class="ic"><use href="#i-plus"/></svg>
+                      <span data-i18n="topics.newTopic">New topic</span>
+                    </button>
+                    <button class="btn small" id="tpExport" disabled>
+                      <svg class="ic"><use href="#i-sheet"/></svg>
+                      <span data-i18n="topics.export">Export</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="tpIndexStatus" class="co-status"></div>
+              </div>
+
+              <!-- Topics pane -->
+              <div id="tpPaneTopics">
+                <div class="card tp-topic-bar" id="tpTopicBar"></div>
+                <div id="tpTopicContent"></div>
+              </div>
+
+              <!-- Word & phrase frequency pane -->
+              <div id="tpPaneTerms" class="hidden">
+                <div class="tp-terms-grid">
+                  <div class="card tp-term-card">
+                    <h2 class="card-title" data-i18n="topics.words">Single words</h2>
+                    <div id="tpWords" class="tp-term-list"></div>
+                  </div>
+                  <div class="card tp-term-card">
+                    <h2 class="card-title" data-i18n="topics.bigrams">Two-word phrases</h2>
+                    <div id="tpBigrams" class="tp-term-list"></div>
+                  </div>
+                  <div class="card tp-term-card">
+                    <h2 class="card-title" data-i18n="topics.trigrams">Three-word phrases</h2>
+                    <div id="tpTrigrams" class="tp-term-list"></div>
+                  </div>
+                </div>
+                <div id="tpTermsNote" class="tp-note"></div>
+              </div>
+
+              <!-- Compare pane -->
+              <div id="tpPaneCompare" class="hidden">
+                <div class="card tp-compare-select">
+                  <label class="filter-field tp-compare-field">
+                    <span data-i18n="topics.selectTopics">Topics to compare</span>
+                    <div id="tpComparePick" class="tp-compare-pick"></div>
+                  </label>
+                  <button class="btn btn-primary small" id="tpCompareRun">
+                    <span data-i18n="topics.runCompare">Compare</span>
+                  </button>
+                </div>
+                <div id="tpCompareContent"></div>
               </div>
             </div>
           </section>

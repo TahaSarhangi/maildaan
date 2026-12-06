@@ -1547,3 +1547,127 @@ mark { background: var(--primary-soft); color: var(--primary);
 .ic-title { width: 15px; height: 15px; vertical-align: -2px;
   margin-inline-end: 5px; color: var(--primary); }
 #appPasswordCard .form-actions .btn { flex: 0 0 auto; }
+
+/* ------------------------------------------------------------ topic insights
+ *
+ * One bilingual workspace over the archive's own correspondence: word and
+ * phrase frequency, user-defined topics, per-topic statistics, comparison
+ * with exact overlap and drill-down. The workspace reuses the analytics
+ * card grid, KPI cards, chart cards and tables; only the topic bar, the
+ * definition card, the frequency columns, the comparison picker, the index
+ * status panel and the topic editor are its own. */
+
+.topics-view { overflow-y: auto; padding: 18px; }
+.topics-wrap { display: flex; flex-direction: column; gap: 14px;
+  max-width: 1400px; margin: 0 auto; }
+.topics-toolbar { max-width: none; padding: 14px 16px; }
+.tp-date-field { min-width: 136px; }
+.tp-check-field { display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12.5px; color: var(--text); font-weight: 600;
+  align-self: end; padding-bottom: 8px; cursor: pointer; }
+.tp-check-field input { width: 15px; height: 15px; accent-color: var(--primary);
+  cursor: pointer; }
+
+/* Topic bar: one chip per stored topic with its live message count. */
+.tp-topic-bar { max-width: none; padding: 10px 12px; display: flex;
+  flex-wrap: wrap; gap: 8px; align-items: center; }
+.tp-chip { display: inline-flex; align-items: center; gap: 7px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; padding: 5px 13px; font-size: 12.5px;
+  font-weight: 600; color: var(--text); cursor: pointer; }
+.tp-chip:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.tp-chip.active { background: var(--primary-soft); color: var(--primary);
+  border-color: var(--primary); }
+.tp-chip-count { font-size: 11px; font-weight: 700; color: var(--muted);
+  background: var(--surface-2); border-radius: 10px; padding: 1px 8px;
+  unicode-bidi: plaintext; }
+.tp-chip.active .tp-chip-count { background: var(--primary); color: #fff; }
+.tp-chip-add { border-style: dashed; color: var(--muted); font-weight: 600; }
+.tp-plus { font-size: 14px; font-weight: 700; line-height: 1; }
+.tp-empty-topics { color: var(--muted); font-size: 12.5px; padding: 4px 2px; }
+
+/* Topic definition card: the stored filters exactly as they apply. */
+.tp-definition { max-width: none; padding: 14px 18px; }
+.tp-def-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; }
+.tp-def-actions { display: inline-flex; gap: 8px; }
+.tp-def-row { display: flex; gap: 10px; margin-top: 8px; font-size: 12.5px;
+  align-items: flex-start; }
+.tp-def-label { font-weight: 700; color: var(--muted); min-width: 92px;
+  flex: 0 0 auto; }
+.tp-def-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tp-tag { display: inline-block; font-size: 10.5px; font-weight: 700;
+  padding: 2px 9px; border-radius: 10px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--muted); white-space: nowrap; }
+.tp-def-exclude .tp-kw { border-color: var(--danger); color: var(--danger);
+  background: var(--danger-soft); }
+.tp-kw { display: inline-block; font-size: 11.5px; font-weight: 600;
+  padding: 2px 10px; border-radius: 10px; border: 1px solid var(--primary);
+  background: var(--primary-soft); color: var(--primary); margin: 1px 0; }
+
+/* Topic statistics layout. */
+.tp-split { display: grid; grid-template-columns: repeat(auto-fit,
+  minmax(320px, 1fr)); gap: 14px; align-items: start; }
+.tp-section-card { max-width: none; padding: 14px 18px; }
+.tp-compare-card { grid-column: 1 / -1; }
+.tp-loading { max-width: none; padding: 18px; }
+.tp-empty { max-width: none; padding: 22px 18px; }
+.tp-empty .btn { margin-top: 10px; }
+.clickable-row { cursor: pointer; }
+.clickable-row:hover td { background: var(--primary-soft); }
+
+/* Transparency notes under the figures. */
+.tp-notes { display: flex; flex-direction: column; gap: 6px; }
+.tp-note { display: flex; align-items: flex-start; gap: 8px;
+  font-size: 12px; color: var(--muted); margin: 0;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 8px 12px; line-height: 1.6; }
+.tp-note .ic { width: 14px; height: 14px; flex: 0 0 auto; margin-top: 2px; }
+
+/* Word and phrase frequency: three side-by-side rankings. */
+.tp-terms-grid { display: grid; grid-template-columns: repeat(3, 1fr);
+  gap: 14px; align-items: start; }
+@media (max-width: 1100px) { .tp-terms-grid { grid-template-columns: 1fr; } }
+.tp-term-card { max-width: none; padding: 14px 16px 10px; }
+.tp-term-list { max-height: 520px; overflow-y: auto; }
+.tp-term-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.tp-term-table td { padding: 6px 8px; border-bottom: 1px dashed var(--border);
+    vertical-align: top; }
+.tp-term-table tr:last-child td { border-bottom: none; }
+.tp-term { font-weight: 600; overflow-wrap: anywhere; }
+.tp-num { text-align: end; white-space: nowrap; width: 74px;
+  unicode-bidi: plaintext; color: var(--muted); }
+.tp-num-msgs { width: 84px; color: var(--text); font-weight: 700; }
+.tp-term-empty { padding: 10px 2px; }
+.tp-legend { display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px;
+  color: var(--muted); margin-bottom: 8px; }
+.tp-legend-item b { font-weight: 600; color: var(--text); font-style: normal; }
+
+/* Comparison picker and results. */
+.tp-compare-select { max-width: none; padding: 14px 16px;
+  display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; }
+.tp-compare-field { flex: 1 1 340px; }
+.tp-compare-pick { display: flex; flex-wrap: wrap; gap: 10px 18px;
+  margin-top: 6px; }
+.tp-compare-item { display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.tp-compare-item input { width: 15px; height: 15px;
+  accent-color: var(--primary); cursor: pointer; }
+.tp-compare-item small { font-weight: 500; }
+.tp-org-note { margin-top: 0; }
+
+/* Term index status panel: coverage, progress and the run/cancel actions. */
+.tp-index-running { display: flex; align-items: center; gap: 12px;
+  flex-wrap: wrap; }
+.tp-index-running .progress-track { flex: 1 1 180px; }
+.tp-index-pending { display: flex; align-items: center; gap: 10px;
+  flex-wrap: wrap; }
+.tp-index-pending span { display: inline-flex; align-items: center;
+  gap: 6px; }
+.tp-index-note { margin: 6px 0 0; font-size: 12px; }
+
+/* Topic editor. */
+.tp-editor .tp-editor-row { display: grid;
+  grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+@media (max-width: 640px) { .tp-editor .tp-editor-row { grid-template-columns: 1fr; } }
+.tp-textarea { resize: vertical; min-height: 64px; font-family: inherit; }
