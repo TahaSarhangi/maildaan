@@ -1735,11 +1735,17 @@ class AppApi:
             return {"error_key": "accounts.none"}
         options = self._parse_options(options_json)
         days = self._contact_inactive_days(config.load_settings())
+        # The entity timeline follows the interface language exactly like the
+        # analytics workspace: contacts.profile reads it out of the scope
+        # configuration, so the request's top-level 'lang' (falling back to
+        # the saved setting) is merged into the scope here.
+        scope = dict(options.get("scope") or {})
+        scope["lang"] = self._analytics_lang(options)
         try:
             with storage.ArchiveDB(paths["db"]) as db:
                 return contacts.profile(
                     db, account, str(options.get("kind") or "contact"),
-                    options.get("key") or "", options.get("scope") or {},
+                    options.get("key") or "", scope,
                     sections=options.get("sections"),
                     archive_root=paths["root"], inactive_days=days,
                     limit=int(options.get("limit") or 10))
@@ -1775,11 +1781,15 @@ class AppApi:
             "MailDaan", f"maildaan-contacts-{stamp}.xlsx", extension="xlsx")
         if not target:
             return None
+        # Same language seam as the live profile: the workbook's activity
+        # timeline aggregates by the Jalali calendar in Persian.
+        scope = dict(options.get("scope") or {})
+        scope["lang"] = lang
         try:
             with storage.ArchiveDB(paths["db"]) as db:
                 payload = contacts.profile(
                     db, account, str(options.get("kind") or "contact"),
-                    options.get("key") or "", options.get("scope") or {},
+                    options.get("key") or "", scope,
                     sections=None, archive_root=paths["root"],
                     inactive_days=days, limit=int(options.get("limit") or 10))
             summary = export.build_entity_report(payload, lang, account,
@@ -1926,18 +1936,26 @@ class AppApi:
             snapshot = self.topics_state.snapshot()
         try:
             with storage.ArchiveDB(paths["db"]) as db:
+                # Once-per-upgrade move of an old rowid term index to the
+                # compact layout (~4x smaller). Only while nothing writes the
+                # table; a failure leaves the old layout, which still works.
+                if not self.topics_running():
+                    db.topic_terms_migrate_layout()
                 pending = db.topic_pending_count()
                 coverage = db.topic_index_status()
+                index = db.topic_terms_stats()
         except Exception:
             logger.error("topics status failed\n%s", traceback.format_exc())
             return {"error_key": "topics.failed"}
         if snapshot:
             snapshot["pending"] = pending
             snapshot["coverage"] = coverage
+            snapshot["index"] = index
             return snapshot
         return {"running": False, "status": "idle", "pending": pending,
                 "done": 0, "total": 0, "percent": 0.0, "terms": 0,
-                "coverage": coverage, "account_id": account["id"],
+                "coverage": coverage, "index": index,
+                "account_id": account["id"],
                 "elapsed_seconds": 0.0, "error_key": ""}
 
     @requires_unlock
@@ -1964,6 +1982,15 @@ class AppApi:
         if self.threads_running() and \
                 self.threads_account_id == account["id"]:
             return {"error_key": "topics.threadsRunning"}
+        # An existing index may still sit in the old (rowid) layout: moving
+        # it to the compact layout before writing makes the new batches land
+        # in the smaller structure. Nothing else writes topic_terms here.
+        try:
+            with storage.ArchiveDB(paths["db"]) as db:
+                db.topic_terms_migrate_layout()
+        except Exception:
+            logger.error("topic layout migration before extraction failed\n%s",
+                         traceback.format_exc())
         self.topics_cancel = threading.Event()
         state = topics.TopicExtractionState()
         state.begin(account["id"])
@@ -1997,6 +2024,46 @@ class AppApi:
         messages stay marked; nothing is lost."""
         self._abort_topics("user request")
         return {"ok": True}
+
+    @requires_unlock
+    @user_facing
+    def topicsReset(self):
+        """Remove the derived term index of the active account and reclaim
+        its database space.
+
+        Only the derived index data is removed (topic_terms rows and the
+        messages.topic_index lifecycle marks); archived messages,
+        attachments, topic definitions, tags, notes and every other user
+        datum stay untouched. Topic figures are unavailable afterwards and
+        the index can be rebuilt at any time. The space is genuinely
+        reclaimed: the result reports the database file size before and
+        after a VACUUM, not a row count dressed up as disk space.
+        """
+        account, paths = self._active_paths()
+        if account is None:
+            return {"error_key": "accounts.none"}
+        if self.topics_running():
+            return {"error_key": "topics.alreadyRunning"}
+        if self.sync_running() and self.sync_account_id == account["id"]:
+            return {"error_key": "topics.syncRunning"}
+        if self.threads_running() and \
+                self.threads_account_id == account["id"]:
+            return {"error_key": "topics.threadsRunning"}
+        db_path = paths["db"]
+        try:
+            before = os.path.getsize(db_path)
+            with storage.ArchiveDB(db_path) as db:
+                rows = db.topic_terms_stats()["rows"]
+                db.topic_reparse()
+                db.topic_vacuum()
+            after = os.path.getsize(db_path)
+        except Exception:
+            logger.error("topic index removal failed\n%s",
+                         traceback.format_exc())
+            return {"error_key": "topics.resetFailed"}
+        return {"ok": True, "rows_removed": rows,
+                "db_bytes_before": before, "db_bytes_after": after,
+                "reclaimed_bytes": max(0, before - after)}
 
     @requires_unlock
     @user_facing

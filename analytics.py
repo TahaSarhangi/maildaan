@@ -218,6 +218,11 @@ def _enrich_network_nodes(network):
         public = (node.get("label") or "") in export.PUBLIC_PROVIDERS
         node["is_public_provider"] = public
         node["is_organization"] = registered and not public
+        if node.get("type") == "correspondent":
+            # The display name chosen exactly as the report contacts sheet,
+            # so the ranking table shows the same name everywhere.
+            node["display_name"] = export.choose_display_name(
+                node.pop("names", None), node.get("id") or "")
     return network
 
 
@@ -296,7 +301,12 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
     kpis = db.analytics_kpis(SCOPE_TABLE)
     counts = db.analytics_participant_counts(SCOPE_TABLE, own)
     resolved = resolve_granularity(granularity, kpis)
-    activity = db.analytics_activity(SCOPE_TABLE, resolved)
+    # The Persian interface buckets by the real Jalali calendar so a chart
+    # labeled with a Jalali month aggregates by that month's actual
+    # boundaries; the payload carries the calendar so labels and drill-down
+    # ranges stay consistent with the keys.
+    calendar = "jalali" if lang == "fa" else "gregorian"
+    activity = db.analytics_activity(SCOPE_TABLE, resolved, calendar)
     correspondents = _enrich_correspondents(
         db.analytics_correspondents(SCOPE_TABLE, own, int(limit)))
     domains = _enrich_domains(
@@ -338,7 +348,7 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
     if "network" in sections:
         network = db.analytics_network(
             SCOPE_TABLE, own,
-            int(options.get("network_limit") or 25))
+            int(options.get("network_limit") or 10))
         _enrich_network_nodes(network)
     attachments_detail = None
     if "attachments" in sections:
@@ -397,6 +407,7 @@ def compute(db, scope_cfg, account, lang="en", granularity="auto", limit=10,
         "scope_window": {"date_from": scope.get("date_from"),
                          "date_to": scope.get("date_to")},
         "granularity": resolved,
+        "calendar": calendar,
         "kpis": kpis,
         "unique_correspondents": counts["correspondents"],
         "unique_domains": counts["domains"],

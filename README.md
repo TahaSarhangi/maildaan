@@ -8,7 +8,7 @@ search and export your email — **completely offline**.
 **Language:** [English](README.md) · [فارسی (Persian)](README.fa.md)
 
 - **Developer:** Titanium — https://github.com/TahaSarhangi
-- **Version:** 1.5.0
+- **Version:** 1.5.1
 - **License:** MIT (see [LICENSE](LICENSE))
 
 ## Why MailDaan
@@ -150,11 +150,11 @@ archive never needs one.
 
 ## Two installers: Standard and Full Offline
 
-MailDaan 1.5.0 ships as **two variants of the same installer**, both signed by the
+MailDaan 1.5.1 ships as **two variants of the same installer**, both signed by the
 same App ID and installing to the same location, so both are interchangeable updates
 of each other:
 
-### Standard installer (recommended) — `MailDaan-Setup-1.5.0.exe`
+### Standard installer (recommended) — `MailDaan-Setup-1.5.1.exe`
 
 - About **17 MB** — the application itself, plus the tiny official Microsoft Edge
   WebView2 Evergreen Bootstrapper (~2 MB) embedded for the one-time runtime install.
@@ -166,10 +166,10 @@ of each other:
   from Microsoft. If you have no internet connection at all, it says so clearly,
   changes nothing, and points you to the Full Offline Installer below.
 
-### Full Offline Installer — `MailDaan-Setup-1.5.0-offline.zip`
+### Full Offline Installer — `MailDaan-Setup-1.5.1-offline.zip`
 
-- A ZIP archive (~296 MB) containing `MailDaan-Setup-1.5.0-offline.exe`, its
-  `MailDaan-Setup-1.5.0-offline.exe.sha256` checksum and `OFFLINE-INSTALL.txt`
+- A ZIP archive (~296 MB) containing `MailDaan-Setup-1.5.1-offline.exe`, its
+  `MailDaan-Setup-1.5.1-offline.exe.sha256` checksum and `OFFLINE-INSTALL.txt`
   with short instructions.
 - For machines with **no internet connection or a restricted network**: it embeds
   the official Microsoft Edge WebView2 Evergreen Standalone Installer (~280 MB),
@@ -194,11 +194,11 @@ These screens were captured in a live environment.
 
 ## Download and install
 
-1. Download **`MailDaan-Setup-1.5.0.exe`** (Standard, recommended) from the
+1. Download **`MailDaan-Setup-1.5.1.exe`** (Standard, recommended) from the
    [Releases](https://github.com/TahaSarhangi/maildaan/releases) page — or, for a machine
-   with no internet connection, **`MailDaan-Setup-1.5.0-offline.zip`** (Full Offline
+   with no internet connection, **`MailDaan-Setup-1.5.1-offline.zip`** (Full Offline
    Installer) and unpack it. Verify the download anytime against the published
-   `MailDaan-Setup-1.5.0.exe.sha256` checksum file (the offline archive carries its own
+   `MailDaan-Setup-1.5.1.exe.sha256` checksum file (the offline archive carries its own
    checksum inside).
 2. Run it. On a machine where the Microsoft Edge WebView2 Evergreen Runtime is not yet
    installed, setup installs it for you: the Standard variant downloads it from Microsoft
@@ -236,6 +236,46 @@ uninstallations.
 8. **Create an Excel report** (optional) — open the report dialog, pick the purpose and
    scope (dates, folders, direction, drafts, keyword) and the sheets you want, and
    generate a formatted bilingual workbook with summaries, charts and statistics.
+
+## What's new in 1.5.1
+
+MailDaan 1.5.1 is a quality release for the 1.5.0 analysis workstation: all
+workspaces and features stay exactly as they are, while the calendar, the
+communication network graph, the Persian interface and the term-index storage
+get measured corrections.
+
+- **A shared bilingual date picker** — every date range in the application (the
+  archive filter, the analytics and topics filters, the contact and
+  conversation reports, the export dialogs) now uses one MailDaan calendar
+  control instead of the browser's native date input. In Persian it is a real
+  **Jalali** calendar (Persian month names, Persian digits, Saturday-first
+  week); in English it is a Gregorian one. The chosen date always travels to
+  the archive as the same unambiguous ISO value, and the analytics timeline
+  aggregates by the real Jalali calendar in Persian and by the Gregorian
+  calendar in English, so a month bucket is the month you actually see.
+- **A deterministic communication network** — the *who corresponds with whom*
+  graph now uses a fixed radial layout with readable vertex spacing and a
+  zoom that fits the panel (the previous graph could clip its outer ring), and
+  it stays laid out the same way every time it is opened.
+- **Complete Persian and English localization** — 27 interface strings that
+  still fell back to English inside the Persian interface (period-comparison
+  headers, the contacts and organization editor, parts of the topics and
+  security tables and more) are now translated, and the term-index dialogs no
+  longer mix English words into a Persian sentence.
+- **Honest term-index storage** — building the term index asks first and shows
+  the storage it will need, estimated from this account's own pending text
+  (about 8 KB per KB of archived text; the exact figure depends on the
+  archive). The workspace reports the exact row count of the index, and a
+  **Remove index data** action removes the derived index and reports the real
+  database file size before and after. Archives from 1.5.0 keep working: their
+  index is moved to the compact layout once, automatically, the first time the
+  Topics workspace opens it, with identical ranking results.
+
+Everything in 1.5.1 preserves your data: messages, `.eml` files, attachments,
+accounts, topics, tags, notes, collections, saved searches and settings carry
+over untouched, and the installer architecture is unchanged from 1.5.0 — the
+Standard installer, the Full Offline variant and the built-in update manager
+all work exactly as before.
 
 ## What's new in 1.5.0
 

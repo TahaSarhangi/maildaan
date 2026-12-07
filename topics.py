@@ -599,7 +599,11 @@ def topic_stats(db, account, topic_id, options=None):
                          folder_ids=window["folder_ids"])
     kpis = db.analytics_kpis(SCOPE_TABLE)
     resolved = analytics.resolve_granularity(granularity, kpis)
-    activity = db.analytics_activity(SCOPE_TABLE, resolved)
+    # The Persian interface buckets the topic timeline by the real Jalali
+    # calendar, exactly like the analytics workspace.
+    calendar = ("jalali" if str(options.get("lang") or "en") == "fa"
+                else "gregorian")
+    activity = db.analytics_activity(SCOPE_TABLE, resolved, calendar)
     correspondents = analytics._enrich_correspondents(
         db.analytics_correspondents(SCOPE_TABLE, own, limit))
     domains = analytics._enrich_domains(
@@ -643,6 +647,7 @@ def topic_stats(db, account, topic_id, options=None):
                   "include_drafts": include_drafts},
         "kpis": kpis,
         "granularity": resolved,
+        "calendar": calendar,
         "activity": activity,
         "direction": [
             {"key": key, "count": kpis[column]}

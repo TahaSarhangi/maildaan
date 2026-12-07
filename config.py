@@ -10,7 +10,7 @@ import sys
 import threading
 
 APP_NAME = "MailDaan"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 # Same value as AppId in installer/maildaan.iss; used for the single-instance
 # mutex name so the update relaunch can never open a second window.
 APP_ID = "F8FF4FD1-7339-4E20-B086-F2E1D3428142"

@@ -2,16 +2,21 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import threading
 import time
+import traceback
 import unicodedata
 import datetime as _dt
 
 import config
+import jalali
 import search
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS folders (
@@ -285,6 +290,12 @@ CREATE TABLE IF NOT EXISTS topic_keywords (
 -- flag: stopwords (and one-character tokens) never alter a topic definition
 -- — topic keywords match the stored terms verbatim — they only keep the
 -- frequency rankings meaningful.
+-- WITHOUT ROWID stores each row inside the primary-key B-tree itself instead
+-- of keeping a separate rowid heap plus a duplicate primary-key index: every
+-- term text is then stored three times (table key, term index, rank index)
+-- rather than five, which measured ~4x smaller for the same rows. Lookups by
+-- message_id (cascade deletes, partial reparse) are served by the primary
+-- key's leading column, so no dedicated message_id index is needed.
 CREATE TABLE IF NOT EXISTS topic_terms (
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     n INTEGER NOT NULL,
@@ -293,9 +304,8 @@ CREATE TABLE IF NOT EXISTS topic_terms (
     count INTEGER NOT NULL DEFAULT 1,
     stop INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_id, n, src, term)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_topic_terms_rank ON topic_terms(n, src, term);
-CREATE INDEX IF NOT EXISTS idx_topic_terms_msg ON topic_terms(message_id);
 CREATE INDEX IF NOT EXISTS idx_topic_terms_term ON topic_terms(term);
 """
 
@@ -430,6 +440,19 @@ def _sql_ext(value):
     return ext.lstrip(".").lower() if ext else ""
 
 
+def _sql_jalali_bucket(day, granularity):
+    """SQLite Jalali bucket of one local 'YYYY-MM-DD': 'jYYYY', 'jYYYY-MM'
+    or 'jYYYY-MM-DD' ('' for an undated/invalid row).
+
+    Persian activity charts aggregate by the actual Jalali calendar instead
+    of relabeling Gregorian buckets with Persian month names. The keys are
+    zero-padded, so SQL ORDER BY stays chronological.
+    """
+    if not day:
+        return None
+    return jalali.jalali_bucket(str(day), granularity or "month")
+
+
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -507,6 +530,10 @@ class ArchiveDB:
             self.conn.create_function("an_day", 1, _sql_local_day)
             self.conn.create_function("an_local", 1, _sql_local_stamp)
             self.conn.create_function("an_ext", 1, _sql_ext)
+            # Jalali activity buckets for the Persian interface: one shared
+            # conversion (jalali.py) so SQL buckets, Excel labels and the
+            # workspace charts can never disagree about a Jalali month.
+            self.conn.create_function("an_jbucket", 2, _sql_jalali_bucket)
             with self._lock:
                 # Additive column migration for archives created before this
                 # schema revision. SCHEMA below creates the thread-linkage and
@@ -2541,7 +2568,7 @@ class ArchiveDB:
                     FROM temp."{name}"''').fetchone()
             return dict(row)
 
-    def analytics_activity(self, name, granularity="month"):
+    def analytics_activity(self, name, granularity="month", calendar="gregorian"):
         """Date buckets of one populated scope, with undated reported once.
 
         Buckets are prefixes of the LOCAL wall-clock date ('YYYY' for
@@ -2549,16 +2576,28 @@ class ArchiveDB:
         comes from the storage.local_time seam (operating-system timezone,
         DST included), so a bucket boundary always falls on local midnight
         — the same boundary the scope's day range and the drill-down of one
-        bucket use. The bucket keys stay Gregorian 'YYYY...' strings, so
-        Jalali labels derive from them identically. Drafts count towards
-        each bucket's total but towards neither incoming nor outgoing, as
-        in the reports; the separate drafts column lets the caller keep a
-        stacked view and the workbook reconciled with the bucket totals.
+        bucket use.
+
+        `calendar='jalali'` groups those local days by the real Jalali
+        calendar (keys 'jYYYY…'), used by the Persian interface so a chart
+        labeled with a Jalali month aggregates by that month's actual
+        boundaries; Jalali keys are zero-padded so sorting stays
+        chronological. Drafts count towards each bucket's total but towards
+        neither incoming nor outgoing, as in the reports; the separate
+        drafts column lets the caller keep a stacked view and the workbook
+        reconciled with the bucket totals.
         """
-        day_sql = {"day": "an_day(date_ts)",
-                   "month": "substr(an_day(date_ts),1,7)",
-                   "year": "substr(an_day(date_ts),1,4)"}.get(
-            granularity, "substr(an_day(date_ts),1,7)")
+        if calendar == "jalali":
+            # The Jalali bucket is derived from the same local day, so the
+            # local-midnight seam is shared with every Gregorian figure.
+            day_expr = "an_jbucket(an_day(date_ts), 'day')"
+            # Jalali keys carry the 'j' prefix: 'jYYYY' (5), 'jYYYY-MM' (8),
+            # 'jYYYY-MM-DD' (11 characters).
+            cut = {"day": 11, "month": 8, "year": 5}.get(granularity, 8)
+        else:
+            day_expr = "an_day(date_ts)"
+            cut = {"day": 10, "month": 7, "year": 4}.get(granularity, 7)
+        day_sql = "substr(" + day_expr + ",1," + str(cut) + ")"
         with self._lock:
             rows = self.conn.execute(
                 f'''SELECT {day_sql} AS bucket,
@@ -2863,11 +2902,16 @@ class ArchiveDB:
         grouped = f"""SELECT {self._domain_of('u.addr')} AS domain,
                               COUNT(DISTINCT lower(u.addr)) AS contacts,
                               COUNT(DISTINCT u.mid) AS messages,
+                              COUNT(DISTINCT CASE WHEN u.side = 'from'
+                                                  THEN u.mid END) AS incoming,
+                              COUNT(DISTINCT CASE WHEN u.side = 'to'
+                                                  THEN u.mid END) AS outgoing,
                               MIN(u.ts) AS first_seen, MAX(u.ts) AS last_seen
                        FROM ({union}) AS u
                        WHERE {u_valid} {u_own_clause}
                        GROUP BY {self._domain_of('u.addr')}"""
         domain_sql = f"""SELECT x.domain, x.contacts, x.messages,
+                                x.incoming, x.outgoing,
                                 x.first_seen, x.last_seen,
                                 o.id IS NOT NULL AS registered_org
                          FROM ({grouped}) AS x
@@ -2929,6 +2973,7 @@ class ArchiveDB:
             account_messages += total
             nodes.append({
                 "id": addr, "type": "correspondent", "messages": total,
+                "incoming": entry["incoming"], "outgoing": entry["outgoing"],
                 "names": entry["names"],
                 "domain": addr.split("@", 1)[-1] if "@" in addr else "",
             })
@@ -2953,6 +2998,7 @@ class ArchiveDB:
                 "id": "__domain__" + domain, "type": "domain",
                 "messages": row["messages"], "label": domain,
                 "contacts": row["contacts"],
+                "incoming": row["incoming"], "outgoing": row["outgoing"],
                 # The raw organization-directory fact; analytics.compute
                 # classifies it (public provider vs directory domain) exactly
                 # like the domain ranking, so a domain is never presented as
@@ -2961,7 +3007,8 @@ class ArchiveDB:
             })
             edges.append({
                 "source": "__account__", "target": "__domain__" + domain,
-                "incoming": 0, "outgoing": 0, "total": row["messages"],
+                "incoming": row["incoming"], "outgoing": row["outgoing"],
+                "total": row["messages"],
                 "first_date": (row["first_seen"][:10]
                                if row["first_seen"] else None),
                 "last_date": (row["last_seen"][:10]
@@ -4924,7 +4971,10 @@ class ArchiveDB:
 
         An explicit user request: the term rows of the selected messages are
         dropped and their lifecycle mark cleared. Without ids the whole index
-        is reset. Message data is never touched.
+        is reset. Message data is never touched. Deleting rows only frees
+        B-tree pages inside the database file; reclaiming the space on disk
+        is the caller's separate, explicit step (see topic_vacuum), so the
+        two effects are never conflated.
         """
         with self._lock:
             if message_ids:
@@ -4941,6 +4991,92 @@ class ArchiveDB:
                 self.conn.execute(
                     "UPDATE messages SET topic_index = NULL")
             self.conn.commit()
+
+    def topic_vacuum(self):
+        """Reclaim the database file space freed by a full index reset.
+
+        VACUUM rewrites the whole file outside any transaction, so it is only
+        ever called for an explicit, user-visible removal of the whole term
+        index — and only when no other writer can be active. Partial
+        reparse deliberately does NOT vacuum: the freed pages are reused by
+        the next extraction batches, which is honest and cheap.
+        """
+        with self._lock:
+            self.conn.execute("VACUUM")
+            self.conn.commit()
+
+    # Row overhead of the compact (WITHOUT ROWID) term index measured on a
+    # synthetic sample: about 37 bytes per row regardless of vocabulary
+    # (the term text itself lives in the key plus the two indexes). Used only
+    # for the labeled "about" estimate of index storage; row counts are exact.
+    TOPIC_TERMS_BYTES_PER_ROW = 37
+
+    def topic_terms_stats(self):
+        """Exact row counts plus a labeled storage estimate of the term index.
+
+        Rows, distinct terms and the pending text volume are exact; the byte
+        figure is an approximation, surfaced as "about", because per-object
+        page accounting (dbstat) is unavailable in this SQLite build.
+        """
+        with self._lock:
+            rows, distinct = self.conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT term) FROM topic_terms"
+            ).fetchone()
+            pending_text = self.conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(subject) + LENGTH(plain_body)), 0) "
+                "FROM messages WHERE topic_index IS NULL AND complete = 1"
+            ).fetchone()[0]
+        est = rows * self.TOPIC_TERMS_BYTES_PER_ROW
+        # A pending message carries the same text shape as an indexed one:
+        # the measured sample held about 4.44 text bytes per term row, so the
+        # same per-row constant estimates the storage a full build would add.
+        est_build = pending_text * self.TOPIC_TERMS_BYTES_PER_ROW / 4.44
+        return {"rows": int(rows), "distinct_terms": int(distinct),
+                "est_bytes": int(est), "est_build_bytes": int(est_build)}
+
+    def topic_terms_migrate_layout(self):
+        """One-time move of an old rowid topic_terms table to the compact
+        WITHOUT ROWID layout (~4x smaller for the same rows).
+
+        The table is derived data, so a failed migration is never fatal: the
+        layout simply stays the old (larger) one and everything still works.
+        Idempotent — a table already in the compact layout is a no-op.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'topic_terms'").fetchone()
+            if not row or "WITHOUT ROWID" in (row[0] or ""):
+                return False
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute("ALTER TABLE topic_terms RENAME TO topic_terms_old")
+                self.conn.execute(
+                    "CREATE TABLE topic_terms ("
+                    "message_id INTEGER NOT NULL REFERENCES messages(id) "
+                    "ON DELETE CASCADE, n INTEGER NOT NULL, "
+                    "src TEXT NOT NULL, term TEXT NOT NULL, "
+                    "count INTEGER NOT NULL DEFAULT 1, "
+                    "stop INTEGER NOT NULL DEFAULT 0, "
+                    "PRIMARY KEY (message_id, n, src, term)) WITHOUT ROWID")
+                self.conn.execute(
+                    "INSERT INTO topic_terms (message_id, n, src, term, count, stop) "
+                    "SELECT message_id, n, src, term, count, stop "
+                    "FROM topic_terms_old")
+                self.conn.execute("DROP TABLE topic_terms_old")
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_topic_terms_rank "
+                    "ON topic_terms(n, src, term)")
+                self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_topic_terms_term "
+                    "ON topic_terms(term)")
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                logger.error("topic_terms layout migration failed\n%s",
+                             traceback.format_exc())
+                return False
 
     def topic_index_status(self):
         """Coverage of the term index over the complete rows of the archive."""

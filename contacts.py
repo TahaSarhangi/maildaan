@@ -379,6 +379,11 @@ def profile(db, account, kind, key, scope_cfg=None, sections=None,
                "pending": coverage["pending"], "coverage": coverage}
     attachments = db.analytics_attachments(SCOPE_TABLE)
     granularity = resolve_granularity("auto", kpis)
+    # The Persian interface buckets the entity timeline by the real Jalali
+    # calendar, like the analytics workspace (the scope carries the lang).
+    calendar = ("jalali"
+                if str((scope_cfg or {}).get("lang") or "en") == "fa"
+                else "gregorian")
     if threads["available"]:
         if "conversations" in wanted:
             threads.update({
@@ -451,12 +456,14 @@ def profile(db, account, kind, key, scope_cfg=None, sections=None,
         "comparison": comparison,
         "notes": notes,
         "granularity": granularity,
+        "calendar": calendar,
         "sections": sorted(wanted),
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
     }
 
     if "timeline" in wanted:
-        payload["activity"] = db.analytics_activity(SCOPE_TABLE, granularity)
+        payload["activity"] = db.analytics_activity(SCOPE_TABLE,
+                                                     granularity, calendar)
     if "subjects" in wanted:
         payload["subjects"] = db.entity_subjects(SCOPE_TABLE, int(limit))
     if "attachments" in wanted:

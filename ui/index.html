@@ -514,17 +514,29 @@
                        only to observed correspondents and domains — never
                        between two external participants. -->
                   <section id="anPaneNetwork" class="an-pane hidden">
-                    <div class="card an-chart-card an-chart-wide">
+                    <div class="card an-chart-card an-chart-wide an-net-graph">
                       <div class="an-chart-head">
                         <h2 class="an-chart-title" data-i18n="analytics.networkTitle">Communication network</h2>
                         <span class="an-chart-tools">
+                          <select id="anNetworkView" class="select an-granularity"
+                                  data-i18n-title="analytics.networkView" title="Show">
+                            <option value="correspondents"
+                                    data-i18n="analytics.networkViewPeople">Correspondents</option>
+                            <option value="domains"
+                                    data-i18n="analytics.networkViewDomains">Domains</option>
+                          </select>
                           <select id="anNetworkLimit" class="select an-granularity"
                                   data-i18n-title="analytics.networkLimit" title="Display limit">
-                            <option value="10">10</option>
-                            <option value="25" selected>25</option>
+                            <option value="8">8</option>
+                            <option value="10" selected>10</option>
+                            <option value="25">25</option>
                             <option value="50">50</option>
                             <option value="100">100</option>
                           </select>
+                          <button class="btn btn-ghost small" id="anNetworkReset"
+                                  data-i18n-title="analytics.networkReset" title="Reset view">
+                            <svg class="ic"><use href="#i-sync"/></svg>
+                          </button>
                           <button class="btn btn-ghost small an-save-img" data-chart="network"
                                   data-i18n-title="analytics.saveImage" title="Save as PNG">
                             <svg class="ic"><use href="#i-download"/></svg>
@@ -533,6 +545,13 @@
                       </div>
                       <div id="anNetworkSub" class="an-chart-sub"></div>
                       <div id="chartNetwork" class="an-chart an-chart-tall"></div>
+                    </div>
+                    <div class="card an-chart-card an-chart-wide an-network-card">
+                      <div class="an-chart-head">
+                        <h2 class="an-chart-title" id="anNetworkTableTitle"
+                            data-i18n="analytics.networkTable">Relationship ranking</h2>
+                      </div>
+                      <div id="anNetworkTable" class="an-network-table-wrap"></div>
                     </div>
                   </section>
 
@@ -1162,6 +1181,7 @@
   <!-- Locally bundled ECharts 6.1.0 (Apache License 2.0): no remote runtime
        dependency, the charts render fully offline. -->
   <script src="echarts/echarts.min.js"></script>
+  <script src="datepicker.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

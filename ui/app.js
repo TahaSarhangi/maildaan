@@ -253,6 +253,11 @@ async function loadLocale(lang) {
   } catch (e) {
     state.locale = {};
   }
+  // The shared date picker is a separate module without access to this
+  // closure: push the active language and locale to it so its calendar
+  // (Persian or Gregorian) always follows the interface language, not the
+  // operating system or WebView2 locale.
+  if (window.MDPicker) MDPicker.setLocale(state.lang, state.locale);
 }
 
 function applyTranslations() {
@@ -301,6 +306,9 @@ async function applyLanguage(lang) {
   await loadLocale(lang);
   state.folderDisplay = (state.locale.folders && state.locale.folders.map) || {};
   applyTranslations();
+  // Date fields re-render in the new calendar while keeping the same
+  // underlying ISO value, so a selected date survives a language switch.
+  if (window.MDPicker) MDPicker.refreshAll();
   updateThemeButton();
   updateLangButton();
   renderAccounts();
@@ -4077,6 +4085,10 @@ function renderReportDialog() {
   ]);
   $("modalCard").classList.add("report-card");
   updateReportSummary();
+  // The dialog's date fields are dynamically created, so the shared
+  // bilingual date picker is attached after insertion (it replaces the
+  // native input, which never serves the Persian calendar).
+  if (window.MDPicker) MDPicker.enhanceAll($("modalCard"));
   bindReportDialog();
 }
 
@@ -4441,6 +4453,9 @@ function anDate(value) {
 function bucketLabel(key, granularity) {
   if (key === null || key === undefined || key === "") return anKey("undated", "Undated");
   const k = String(key);
+  // Jalali bucket keys ('jYYYY…') come from the Persian aggregation: label
+  // them from the Jalali date itself, never by relabeling a Gregorian date.
+  if (k.charAt(0) === "j") return jalaliBucketLabel(k, granularity);
   const iso = k.length === 4 ? k + "-01-01" : (k.length === 7 ? k + "-01" : k.slice(0, 10));
   const d = new Date(iso + "T00:00:00Z");
   const fmt = anFormatters();
@@ -4450,15 +4465,61 @@ function bucketLabel(key, granularity) {
     return fmt.day.format(d);
   } catch (e) { return toDigits(k); }
 }
+
+// Persian month names for Jalali bucket labels (the same list as the
+// date picker and the Excel reports).
+function anFaMonths() {
+  if (window.MDPicker) {
+    const names = MDPicker.cal.monthNames();
+    if (names && names.length === 12) return names;
+  }
+  return ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"];
+}
+
+function jalaliBucketLabel(k, granularity) {
+  const jy = Number(k.substr(1, 4)), jm = Number(k.substr(6, 2));
+  const months = anFaMonths();
+  if (granularity === "year") return toDigits(jy);
+  if (granularity === "month") {
+    if (jm >= 1 && jm <= 12) return months[jm - 1] + " " + toDigits(jy);
+    return toDigits(jy + "/" + String(jm).padStart(2, "0"));
+  }
+  const jd = Number(k.substr(9, 2));
+  return toDigits(jd) + " " + (months[jm - 1] || "") + " " + toDigits(jy);
+}
 // Inclusive [from, to] epoch bounds of one activity bucket in the LOCAL
 // timezone. The bucket keys are local-day strings (SQLite 'localtime'), so
 // the drill-down must cover exactly those local days: local Date
 // construction uses the same operating-system timezone as Python's
 // time.mktime and SQLite's 'localtime' modifier, so a bucket boundary
 // always falls on local midnight — including across a DST transition,
-// where a local day is 23 or 25 hours long.
+// where a local day is 23 or 25 hours long. A Jalali bucket is first
+// converted to its exact Gregorian day range, so the drill covers exactly
+// the Jalali month/year it labels.
 function bucketRange(key, granularity) {
   const k = String(key);
+  if (k.charAt(0) === "j") {
+    const jy = Number(k.substr(1, 4)), jm = Number(k.substr(6, 2));
+    let startJ, endJ;
+    if (granularity === "year") {
+      startJ = [jy, 1, 1];
+      endJ = [jy, 12, MDPicker.cal.jMonthLen(jy, 12)];
+    } else if (granularity === "month") {
+      startJ = [jy, jm, 1];
+      endJ = [jy, jm, MDPicker.cal.jMonthLen(jy, jm)];
+    } else {
+      const jd = Number(k.substr(9, 2));
+      startJ = [jy, jm, jd];
+      endJ = [jy, jm, jd];
+    }
+    const s = MDPicker.cal.j2g(startJ[0], startJ[1], startJ[2]);
+    const e = MDPicker.cal.j2g(endJ[0], endJ[1], endJ[2]);
+    return [
+      Math.floor(new Date(s[0], s[1] - 1, s[2], 0, 0, 0).getTime() / 1000),
+      Math.floor(new Date(e[0], e[1] - 1, e[2], 23, 59, 59).getTime() / 1000),
+    ];
+  }
   let startISO = k.slice(0, 10), endISO = startISO;
   if (granularity === "year") {
     startISO = k + "-01-01"; endISO = k + "-12-31";
@@ -4501,7 +4562,7 @@ function analyticsOptions() {
     // always part of the payload. The network display limit bounds the
     // rendered graph only — the totals still count the whole scope.
     sections: [an.section || "overview"],
-    network_limit: netLimit ? Number(netLimit.value) || 25 : 25,
+    network_limit: netLimit ? Number(netLimit.value) || 10 : 10,
     attachment_limit: Number($("anLimit").value) || 10,
   };
 }
@@ -5051,8 +5112,14 @@ function renderActivityChart(p) {
   const undated = activity.undated || 0;
   const granWord = anKey(g === "day" ? "granDayWord" : g === "year" ? "granYearWord" : "granMonthWord",
     g === "day" ? "day" : g === "year" ? "year" : "month");
+  // The buckets follow the interface calendar (Jalali in Persian), so the
+  // subtitle says which calendar the bucket boundaries belong to.
+  const calWord = anKey(p.calendar === "jalali" ? "subCalendarJalali"
+                                                : "subCalendarGregorian",
+    p.calendar === "jalali" ? "Solar Hijri calendar" : "Gregorian calendar");
   if (sub)
-    sub.textContent = anKey("subGranularity", "Grouped by {granularity}").replace("{granularity}", granWord) +
+    sub.textContent = anKey("subGranularity", "Grouped by {granularity}").replace("{granularity}", granWord)
+      + " • " + calWord +
       (undated ? " • " + anKey("subUndated", "{n} message(s) without a date are not shown in the timeline")
         .replace("{n}", anNum(undated)) : "");
   if (!rows.length) { anEmptyChart("chartActivity"); return; }
@@ -5614,13 +5681,13 @@ function renderHourPatternChart(p) {
 /* ----------------------------------------------------- communication network */
 
 function renderNetworkChart(p) {
-  const chart = anChart("chartNetwork");
   const sub = $("anNetworkSub");
   const net = p.network || {};
   const nodes = net.nodes || [], edges = net.edges || [];
-  if (!chart) { if (sub) sub.textContent = ""; return; }
-  const totals = net.totals || {}, shown = net.shown || {};
+  const an = anState();
+  const dom = $("chartNetwork");
   if (sub) {
+    const totals = net.totals || {}, shown = net.shown || {};
     const parts = [anKey("networkShown",
       "Showing {sc} of {tc} correspondents and {sd} of {td} domains; the display limit bounds the graph only — the totals count the whole scope.")
       .replace("{sc}", anNum(shown.correspondents || 0))
@@ -5631,22 +5698,106 @@ function renderNetworkChart(p) {
       "Edges run only between the account and an observed correspondent or domain — never between two external participants, whose direct correspondence this archive cannot observe. A domain is a classification hint, not a verified organization."));
     sub.textContent = parts.join(" • ");
   }
-  if (!nodes.length) { anEmptyChart("chartNetwork"); return; }
+  if (!dom || !window.echarts || dom.offsetWidth === 0 || dom.offsetHeight === 0) {
+    // A hidden pane is a degenerate coordinate system for the graph chart
+    // (zero-size container); the pane is shown before the section's data
+    // arrives, so this only guards a re-render that races the pane switch.
+    // The ranking table does not depend on the chart and still renders.
+    renderNetworkTable({ view: (an.networkView || "correspondents"), selected: null });
+    return;
+  }
+  const chart = anChart("chartNetwork");
+  if (!chart) { renderNetworkTable({ view: "correspondents", selected: null }); return; }
+  const viewSel = $("anNetworkView");
+  // The view selector (correspondents / domains) is part of the workspace
+  // state so a chart re-render after a language or theme change keeps the
+  // same view; the ranking table below mirrors exactly the drawn nodes.
+  if (viewSel && an.networkView && viewSel.value !== an.networkView
+      && Array.from(viewSel.options).some((o) => o.value === an.networkView)) {
+    viewSel.value = an.networkView;
+  }
+  const view = (viewSel && viewSel.value) || an.networkView || "correspondents";
+  an.networkView = view;
+  const keepSel = $("anNetworkLimit");
+  if (keepSel && net.limit && String(keepSel.value) !== String(net.limit)) {
+    const has = Array.from(keepSel.options).some((o) => o.value === String(net.limit));
+    if (has) keepSel.value = String(net.limit);
+  }
+  // The shown view: only the account plus the selected ring. Each edge runs
+  // account <-> external, so filtering the external nodes (and their edges)
+  // is enough to build one consistent ring.
+  const wantDomain = view === "domains";
+  const ext = nodes.filter((n) => wantDomain ? n.type === "domain"
+                                              : n.type === "correspondent");
+  if (!ext.length) {
+    anEmptyChart("chartNetwork");
+    renderNetworkTable(null);
+    return;
+  }
+  // Deterministic order: the payload is already ranked (messages desc,
+  // then address asc), so the ring position depends only on the data.
+  const byId = {};
+  nodes.forEach((n) => { byId[n.id] = n; });
+  const extEdges = edges.filter((e) => byId[e.target] && byId[e.target].type
+    === (wantDomain ? "domain" : "correspondent"));
   const pal = anPalette();
   const typeNames = {
     account: anKey("nodeAccount", "This account"),
     correspondent: anKey("nodeCorrespondent", "Correspondent"),
     domain: anKey("nodeDomain", "Domain"),
   };
+  const catOf = { account: 0, correspondent: 1, domain: 2 };
   const categories = [
     { name: typeNames.account }, { name: typeNames.correspondent },
     { name: typeNames.domain },
   ];
-  const catOf = { account: 0, correspondent: 1, domain: 2 };
-  const maxMsg = Math.max(1, ...nodes.map((n) => n.messages || 0));
-  const maxEdge = Math.max(1, ...edges.map((e) => e.total || 0));
-  const sizeOf = (n) => n.type === "account" ? 42
-    : Math.round(14 + 24 * Math.sqrt((n.messages || 0) / maxMsg));
+  const maxMsg = Math.max(1, ...ext.map((n) => n.messages || 0));
+  const maxEdge = Math.max(1, ...extEdges.map((e) => e.total || 0));
+  const sizeOf = (n) => n.type === "account" ? 46
+    : Math.round(15 + 26 * Math.sqrt((n.messages || 0) / maxMsg));
+  // Deterministic radial layout: the account sits at the center, the
+  // external nodes on one circle at fixed angles (sorted by rank). No
+  // force simulation, so a re-render paints the identical graph — the
+  // coordinates are bounded and the labels never wander off-canvas.
+  const ring = ext;
+  const radius = Math.max(190, Math.min(420, 46 + ring.length * 21));
+  const angle0 = -Math.PI / 2;
+  const pos = {};
+  pos["__account__"] = { x: 0, y: 0 };
+  ring.forEach((n, i) => {
+    const a = angle0 + (i / Math.max(1, ring.length)) * Math.PI * 2;
+    pos[n.id] = { x: Math.round(Math.cos(a) * radius),
+                  y: Math.round(Math.sin(a) * radius) };
+  });
+  const labelOf = (n) => {
+    if (n.type === "account") return typeNames.account;
+    if (n.type === "domain") return n.label || n.id.replace("__domain__", "");
+    return (n.display_name || n.id || "").trim() || n.id;
+  };
+  const chartNodes = ring.map((n) => ({
+    id: n.id, name: labelOf(n), x: pos[n.id].x, y: pos[n.id].y,
+    category: catOf[n.type] || 1, symbolSize: sizeOf(n),
+    value: n.messages || 0, fixed: true,
+    itemStyle: { color: n.type === "domain" ? pal.success : pal.primary },
+    label: { show: true, baseColor: pal.text,
+      position: pos[n.id].y > 30 ? "bottom" : (pos[n.id].y < -30 ? "top" : "right"),
+      color: pal.text, fontFamily: AN_FONT, fontSize: 11.5,
+      formatter: () => truncMiddle(labelOf(n), 22) },
+    _node: n,
+  }));
+  chartNodes.unshift({
+    id: "__account__", name: typeNames.account, x: 0, y: 0,
+    category: 0, symbolSize: 46, value: 0, fixed: true,
+    itemStyle: { color: pal.warning },
+    label: { show: true, position: "bottom", color: pal.text,
+      fontFamily: AN_FONT, fontSize: 12, fontWeight: 700,
+      formatter: () => typeNames.account },
+  });
+  const chartEdges = extEdges.map((e) => ({
+    source: e.source, target: e.target, value: e.total || 0,
+    lineStyle: { width: Math.max(1, Math.round(1 + 6 * (e.total / maxEdge))) },
+    _edge: e, _baseWidth: Math.max(1, Math.round(1 + 6 * (e.total / maxEdge))),
+  }));
   chart.setOption({
     textStyle: { fontFamily: AN_FONT, color: pal.text, fontSize: 12 },
     legend: { data: categories.map((c) => c.name), top: 0, right: 6,
@@ -5656,47 +5807,79 @@ function renderNetworkChart(p) {
       formatter: (params) => {
         if (params.dataType === "edge") {
           const e = params.data;
-          return "<b>" + esc(anKey("networkEdge", "Correspondence")) + "</b><br>" +
+          const t = byId[e.target] || {};
+          const who = t.type === "domain"
+            ? (t.label || "")
+            : ((t.display_name || "") + " ‹" + (t.id || "") + "›").trim();
+          return "<b>" + esc(who || e.target) + "</b><br>" +
+            "<b>" + esc(anKey("networkEdge", "Correspondence")) + "</b><br>" +
             esc(anKey("messagesCol", "Messages")) + ": " + anNum(e.total || 0) +
             " (" + esc(anKey("incoming", "Incoming")) + " " + anNum(e.incoming || 0) +
             " • " + esc(anKey("outgoing", "Outgoing")) + " " + anNum(e.outgoing || 0) + ")<br>" +
             (e.first_date ? esc(anKey("networkFirst", "First")) + ": " + esc(anDate(e.first_date)) : "") +
             (e.last_date ? "<br>" + esc(anKey("networkLatest", "Latest")) + ": " + esc(anDate(e.last_date)) : "");
         }
-        const n = params.data;
-        const lines = ["<b>" + esc(n.label || n.id) + "</b>",
-          typeNames[n.type] || n.type,
-          esc(anKey("messagesCol", "Messages")) + ": " + anNum(n.messages || 0)];
+        const n = params.data && params.data._node;
+        if (!n) return "";
+        const lines = ["<b>" + esc(labelOf(n)) + "</b>"];
+        if (n.type === "correspondent")
+          lines.push(esc(n.id || ""));
+        lines.push(typeNames[n.type] || n.type);
+        lines.push(esc(anKey("messagesCol", "Messages")) + ": " + anNum(n.messages || 0) +
+          " (" + esc(anKey("incoming", "Incoming")) + " " + anNum(n.incoming || 0) +
+          " • " + esc(anKey("outgoing", "Outgoing")) + " " + anNum(n.outgoing || 0) + ")");
         if (n.contacts != null)
           lines.push(esc(anKey("domainContacts", "unique contacts")) + ": " + anNum(n.contacts));
+        if (n.first_date)
+          lines.push(esc(anKey("networkFirst", "First")) + ": " + esc(anDate(n.first_date)));
+        if (n.last_date)
+          lines.push(esc(anKey("networkLatest", "Latest")) + ": " + esc(anDate(n.last_date)));
         return lines.join("<br>");
       } }, anTooltip(pal)),
     series: [{
-      type: "graph", layout: "force", roam: true, draggable: true,
+      type: "graph",
+      // Fixed coordinates (layout 'none'): deterministic, bounded, no
+      // force simulation, so zoom/pan and re-renders stay stable.
+      layout: "none", roam: true, draggable: false,
       categories: categories,
-      label: { show: true, position: "right", color: pal.text,
-        fontFamily: AN_FONT, fontSize: 11,
-        formatter: (p) => p.data.label || p.data.id },
-      lineStyle: { color: pal.muted, opacity: 0.5, curveness: 0.12 },
+      label: { show: true, color: pal.text, fontFamily: AN_FONT },
+      lineStyle: { color: pal.muted, opacity: 0.45, curveness: 0.08 },
       emphasis: { focus: "adjacency",
-        lineStyle: { width: 3, opacity: 0.9 } },
-      force: { repulsion: 150, edgeLength: [70, 170], gravity: 0.08,
-        layoutAnimation: false },
-      data: nodes.map((n) => ({
-        id: n.id, name: n.label || n.id, category: catOf[n.type] || 1,
-        symbolSize: sizeOf(n), value: n.messages || 0,
-        itemStyle: { color: n.type === "account" ? pal.warning
-          : n.type === "domain" ? pal.success : pal.primary },
-        _node: n,
-      })),
-      edges: edges.map((e) => ({
-        source: e.source, target: e.target,
-        value: e.total || 0,
-        lineStyle: { width: Math.max(1, Math.round(1 + 6 * (e.total / maxEdge))) },
-        _edge: e,
-      })),
+        lineStyle: { width: 3, opacity: 0.9 },
+        itemStyle: { shadowBlur: 10, shadowColor: "rgba(0,0,0,.25)" } },
+      // Keep the whole ring visible on first paint whatever the container
+      // size is; the user can zoom and pan with the roam controller. The fit
+      // uses the container's smaller side (the ring spans the same diameter
+      // in both axes), so a short pane never clips the top and bottom nodes.
+      center: ["50%", "52%"],
+      zoom: Math.max(0.45, Math.min(1,
+        Math.min(dom.offsetWidth, dom.offsetHeight) / (radius * 2.4))),
+      data: chartNodes,
+      edges: chartEdges,
     }],
   }, true);
+  // Selection highlighting independent of hover: the chosen node and its
+  // edge light up, everything else dims, until another node is chosen.
+  let selected = null;
+  const highlight = (id) => {
+    selected = id;
+    chartNodes.forEach((n) => {
+      const dim = selected && selected !== n.id && n.id !== "__account__";
+      n.itemStyle = Object.assign({}, n.itemStyle, { opacity: dim ? 0.25 : 1 });
+      n.label = Object.assign({}, n.label, {
+        color: dim ? pal.muted : (n.label.baseColor || pal.text),
+      });
+    });
+    chartEdges.forEach((e) => {
+      const on = selected && e.target === selected;
+      e.lineStyle = Object.assign({}, e.lineStyle, {
+        opacity: selected && !on ? 0.12 : 0.45,
+        color: on ? pal.primary : pal.muted,
+        width: on ? Math.max(3, e._baseWidth || 1) : (e._baseWidth || 1),
+      });
+    });
+    chart.setOption({ series: [{ data: chartNodes, edges: chartEdges }] });
+  };
   chart.off("click");
   chart.on("click", (params) => {
     if (params.dataType === "edge") {
@@ -5719,11 +5902,87 @@ function renderNetworkChart(p) {
     if (params.dataType !== "node") return;
     const n = params.data && params.data._node;
     if (!n) return;
-    if (n.type === "correspondent")
-      analyticsDrill({ contact_email: n.id }, "drillCorrespondent", n.label || n.id);
-    else if (n.type === "domain")
-      analyticsDrill({ participant_domain: n.label || n.id.replace("__domain__", "") },
-        "drillDomain", n.label || n.id);
+    if (n.type === "account") return;
+    highlight(n.id);
+    renderNetworkTable({ view: view, selected: n.id });
+  });
+  renderNetworkTable({ view: view, selected: null });
+}
+
+// One middle-anchored truncation: keeps the local part of an address
+// readable in the graph labels while the tooltip and the ranking table
+// always carry the full name and address.
+function truncMiddle(text, max) {
+  const s = String(text || "");
+  if (s.length <= max) return s;
+  const keep = Math.max(4, Math.floor((max - 1) / 2));
+  return s.slice(0, keep) + "…" + s.slice(s.length - keep);
+}
+
+// Ranking table beneath the network graph: exactly the drawn
+// relationships (same order, same counts), click re-opens the drill-down.
+function renderNetworkTable(st) {
+  const box = $("anNetworkTable");
+  if (!box) return;
+  const an = anState();
+  const payload = an.payload || {};
+  const net = payload.network || {};
+  const wantDomain = st && st.view === "domains";
+  const rows = (net.nodes || []).filter((n) => wantDomain
+    ? n.type === "domain" : n.type === "correspondent");
+  const esc2 = (s) => esc(String(s == null ? "" : s));
+  if (!rows.length) {
+    box.innerHTML = '<div class="an-chart-empty">' +
+      esc(anKey("noChartData", "No data in this scope")) + "</div>";
+    return;
+  }
+  const head = ["networkRank", "networkColName", "networkColIncoming",
+    "networkColOutgoing", "networkColMessages", "networkColFirst",
+    "networkColLatest"];
+  const html = ['<table class="co-table co-table-compact">',
+    "<thead><tr>" + head.map((k) =>
+      '<th class="' + (k === "networkColName" ? "" : "num") + '">' +
+      esc(anKey(k, k)) + "</th>").join("") + "</tr></thead><tbody>"];
+  rows.forEach((n, i) => {
+    const name = n.type === "domain" ? (n.label || "")
+      : (n.display_name || n.id || "");
+    const sub = n.type === "domain"
+      ? (n.is_public_provider
+          ? anKey("typeProvider", "Public email provider")
+          : n.contacts != null
+            ? anNum(n.contacts) + " " + anKey("domainContacts", "unique contacts")
+            : "")
+      : n.id || "";
+    const sel = st && st.selected === n.id ? ' class="an-net-row-sel"' : "";
+    html.push('<tr data-net-id="' + esc2(n.id) + '" data-net-type="' +
+      esc2(n.type) + '"' + sel + ">" +
+      '<td class="an-network-rank num">' + toDigits(String(i + 1)) + "</td>" +
+      '<td><div class="an-network-name">' + esc(name) + "</div>" +
+      (sub ? '<div class="an-network-sub">' + esc(sub) + "</div>" : "") +
+      "</td>" +
+      '<td class="num">' + anNum(n.incoming || 0) + "</td>" +
+      '<td class="num">' + anNum(n.outgoing || 0) + "</td>" +
+      '<td class="num"><b>' + anNum(n.messages || 0) + "</b></td>" +
+      '<td class="date">' + esc(n.first_date ? anDate(n.first_date) : "—") + "</td>" +
+      '<td class="date">' + esc(n.last_date ? anDate(n.last_date) : "—") + "</td>" +
+      "</tr>");
+  });
+  html.push("</tbody></table>");
+  box.innerHTML = html.join("");
+  box.querySelectorAll("tr[data-net-id]").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const id = tr.getAttribute("data-net-id");
+      const type = tr.getAttribute("data-net-type");
+      box.querySelectorAll("tr[data-net-id]").forEach((r) =>
+        r.classList.remove("an-net-row-sel"));
+      tr.classList.add("an-net-row-sel");
+      if (type === "domain") {
+        analyticsDrill({ participant_domain: id.replace("__domain__", "") },
+          "drillDomain", id.replace("__domain__", ""));
+      } else {
+        analyticsDrill({ contact_email: id }, "drillCorrespondent", id);
+      }
+    });
   });
 }
 
@@ -6542,6 +6801,9 @@ function coProfileBody(sections) {
   const body = {
     kind: co.profile.kind, key: co.profile.key,
     limit: 10,
+    // The calendar of the activity timeline follows the interface language
+    // (Jalali buckets in Persian), exactly like the analytics workspace.
+    lang: state.lang,
     // The workspace reports the all-time scope: the toolbar offers no
     // period/folder/direction choices, so the request stays untainted.
   };
@@ -7531,6 +7793,21 @@ function bindAnalytics() {
       setAnalyticsSection(btn.getAttribute("data-an-tab")));
   });
   $("anNetworkLimit").addEventListener("change", () => loadAnalytics());
+  const netView = $("anNetworkView");
+  if (netView) netView.addEventListener("change", () => {
+    // The payload already carries both rings; the view switch re-renders
+    // locally without a round-trip and keeps the workspace state.
+    const an = state.analytics;
+    if (an) an.networkView = netView.value;
+    if (an && an.payload) renderNetworkChart(an.payload);
+  });
+  const netReset = $("anNetworkReset");
+  if (netReset) netReset.addEventListener("click", () => {
+    // Re-rendering with notMerge resets zoom and pan (a fresh view
+    // coordinate system) while keeping the same deterministic layout.
+    const an = state.analytics;
+    if (an && an.payload) renderNetworkChart(an.payload);
+  });
   $("anAttKpis").addEventListener("click", (e) => {
     const card = e.target.closest("[data-did]");
     if (!card) return;
@@ -9697,6 +9974,7 @@ function renderTopicsStatus(s) {
   const host = $("tpIndexStatus");
   if (!host) return;
   const coverage = (s && s.coverage) || {};
+  const index = (s && s.index) || {};
   const pending = (s && s.pending) || 0;
   const total = coverage.total || 0;
   const running = !!(s && s.running);
@@ -9726,6 +10004,22 @@ function renderTopicsStatus(s) {
         esc(tpKey("indexRun", "Build the term index")) + "</span></button>" +
       "</div>");
   }
+  // Storage of the derived index, with the removal control: only meaningful
+  // when an index exists and nothing is writing to it. The byte figure is a
+  // labeled estimate (per-object page accounting is unavailable); the row
+  // count is exact.
+  if (!running && index.rows > 0) {
+    parts.push('<div class="tp-index-pending">' +
+      icon("archive") +
+      "<span>" + esc(tpKey("indexStorage",
+        "Term index: {rows} rows over the archive — about {size} of database storage.")
+        .replace("{rows}", anNum(index.rows))
+        .replace("{size}", formatBytes(index.est_bytes || 0))) + "</span>" +
+      '<button class="btn small" id="tpIndexRemove">' +
+        '<svg class="ic"><use href="#i-trash"/></svg><span>' +
+        esc(tpKey("indexRemove", "Remove index data")) + "</span></button>" +
+      "</div>");
+  }
   const partial = coverage.partial || 0;
   const emptyText = coverage.empty_text || 0;
   if (!running && total && (partial || emptyText)) {
@@ -9743,6 +10037,8 @@ function renderTopicsStatus(s) {
   host.innerHTML = parts.join("");
   const run = $("tpIndexRun");
   if (run) run.addEventListener("click", tpIndexRun);
+  const remove = $("tpIndexRemove");
+  if (remove) remove.addEventListener("click", tpIndexRemove);
   const cancel = $("tpIndexCancel");
   if (cancel) cancel.addEventListener("click", tpIndexCancel);
 }
@@ -9784,9 +10080,80 @@ async function pollTopicsStatus() {
 }
 
 async function tpIndexRun() {
+  // Building the term index adds derived rows to the archive database —
+  // substantial storage the user should consent to with a size estimate in
+  // front of them, derived from this account's actual pending text.
+  const tp = tpState();
+  const est = ((tp.extract || {}).index || {}).est_build_bytes || null;
+  const detail = est != null
+    ? tpKey("indexConfirmBody", "The term index adds about {size} to the archive database (roughly 8x the archived text: every word and two- and three-word phrase of every message, stored for exact counting). You can remove the index later and the space is reclaimed.")
+        .replace("{size}", formatBytes(est))
+    : tpKey("indexConfirmBodyNoEst", "The term index stores every word and two- and three-word phrase of every message for exact counting, which adds substantial storage to the archive database. You can remove the index later and the space is reclaimed.");
+  showModal(tpKey("indexConfirmTitle", "Build the term index?"),
+    "<p>" + esc(detail) + "</p>",
+    [{ label: tpKey("indexConfirmCancel", "Not now") },
+     { label: tpKey("indexConfirmOk", "Build it"), primary: true,
+       onClick: () => tpIndexRunConfirmed() }]);
+}
+
+async function tpIndexRunConfirmed() {
+  const tp = tpState();
+  // The confirmation covers this click only: the next build asks again.
   const res = await api().topicsExtract();
   if (!res || res.error_key) { if (res) reportError(res); return; }
+  tp.extract = await api().topicsStatus();
+  renderTopicsStatus(tp.extract);
   pollTopicsStatus();
+}
+
+function tpIndexRemove() {
+  // Removal is destructive to the derived index only: the confirm states
+  // exactly what stays, and the backend reports the real file size before
+  // and after, so no row count is ever shown as reclaimed disk space.
+  const tp = tpState();
+  const index = ((tp.extract || {}).index) || {};
+  const rows = index.rows ? anNum(index.rows) : "";
+  const size = index.est_bytes ? formatBytes(index.est_bytes) : "";
+  // The row and size fragment is locale-aware ("rows"/"about" are words of
+  // the sentence, not raw English injected into the Persian text).
+  let frag = "";
+  if (rows) {
+    frag = " (" + tpKey("indexRowCount", "{rows} rows").replace("{rows}", rows);
+    if (size) frag += ", " + tpKey("indexSizeAbout", "about {size}")
+      .replace("{size}", size);
+    frag += ")";
+  }
+  const detail = tpKey("indexRemoveBody",
+    "This deletes the derived term index{rows}{size} and reclaims the database space it occupies. Your messages, attachments, topic definitions, tags, notes and all other data stay untouched; topic figures are unavailable until you build the index again.")
+    .replace("{rows}", frag)
+    .replace("{size}", "");
+  showModal(tpKey("indexRemoveTitle", "Remove the term index?"),
+    "<p>" + esc(detail) + "</p>",
+    [{ label: tpKey("indexRemoveCancel", "Keep the index") },
+     { label: tpKey("indexRemoveOk", "Remove it"), danger: true,
+       onClick: () => tpIndexRemoveConfirmed() }]);
+}
+
+async function tpIndexRemoveConfirmed() {
+  const tp = tpState();
+  const res = await api().topicsReset();
+  if (!res || res.error_key) { if (res) reportError(res); return; }
+  // Real reclamation, measured on the file itself — and only claimed when
+  // the file actually shrank (a very small index can free nothing).
+  const reclaimed = Number(res.reclaimed_bytes || 0);
+  if (reclaimed > 0) {
+    toast(esc(tpKey("indexRemoved",
+        "Term index removed: {size} of database space reclaimed.")
+        .replace("{size}", formatBytes(reclaimed))), "success");
+  } else {
+    toast(esc(tpKey("indexRemovedNoSpace", "Term index removed.")), "success");
+  }
+  tp.extract = await api().topicsStatus();
+  renderTopicsStatus(tp.extract);
+  // The topics pane figures depend on the index: show the empty state.
+  if (tp.current) loadTopicStats(tp.current);
+  if (tp.tab === "terms") loadTopicsTerms();
+  else if (tp.tab === "compare" && tp.compare) runTopicsCompare();
 }
 
 function tpIndexCancel() {
@@ -9958,6 +10325,10 @@ function requestExit() {
 /* ------------------------------------------------------------------- startup */
 
 function bindOnce() {
+  // Every static date field becomes the shared bilingual calendar (Jalali in
+  // Persian mode, Gregorian in English); the native <input type="date">
+  // stays as the canonical ISO value holder.
+  if (window.MDPicker) MDPicker.enhanceAll();
   $("navArchive").addEventListener("click", goArchive);
   $("navAnalytics").addEventListener("click", goAnalytics);
   $("navContacts").addEventListener("click", goContacts);
@@ -10031,6 +10402,10 @@ async function bootstrap() {
   await loadLocale(state.lang);
   state.folderDisplay = (state.locale.folders && state.locale.folders.map) || {};
   applyTranslations();
+  // The picker was enhanced before the locale was available; now that the
+  // active language is known, refresh every button label in the right
+  // calendar.
+  if (window.MDPicker) MDPicker.refreshAll();
   updateLangButton();
   updateThemeButton();
   renderAccounts();

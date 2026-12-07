@@ -907,6 +907,22 @@ mark { background: var(--primary-soft); color: var(--primary);
 .co-sub-note { font-size: 11px; color: var(--muted); font-style: normal; }
 .co-actions { white-space: nowrap; }
 
+/* Communication network ranking table: one row per drawn relationship,
+ * click re-opens the exact drill-down of the graph node. */
+.an-network-table-wrap { overflow-x: auto; padding: 4px 2px 2px; }
+.an-network-card { padding: 6px 10px 12px; }
+.an-net-graph .an-chart-tall { min-height: 420px; }
+.an-network-rank { width: 34px; text-align: end; unicode-bidi: plaintext; }
+.an-network-name { font-weight: 700; font-size: 13px; }
+.an-network-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px;
+  overflow-wrap: anywhere; }
+.an-network-type { font-size: 11px; font-weight: 700; padding: 3px 10px;
+  border-radius: 11px; border: 1px solid var(--border); white-space: nowrap;
+  color: var(--muted); }
+.co-table tr.an-net-row-sel td { background: var(--primary-soft); }
+.co-table tr[data-net-id] { cursor: pointer; }
+.co-table tr[data-net-id]:hover td { background: var(--primary-soft); }
+
 /* Relationship status: neutral colors only — inactivity is never a
  * verdict, so the badges avoid warning/danger hues on purpose. */
 .co-badge { display: inline-flex; align-items: center; gap: 5px;
@@ -1671,3 +1687,95 @@ mark { background: var(--primary-soft); color: var(--primary);
   grid-template-columns: 1fr 1fr; gap: 10px 14px; }
 @media (max-width: 640px) { .tp-editor .tp-editor-row { grid-template-columns: 1fr; } }
 .tp-textarea { resize: vertical; min-height: 64px; font-family: inherit; }
+
+/* ------------------------------------------------------------ date picker
+ *
+ * One shared bilingual date picker for every date field (archive filters,
+ * analytics scope, topics range, report dialog). The native
+ * <input type="date"> is kept as the canonical value holder but hidden;
+ * this button opens the calendar of the active application language
+ * (Jalali in Persian, Gregorian in English). */
+
+input.mdp-native { display: none !important; }
+.mdp-btn {
+  display: inline-flex; align-items: center; justify-content: flex-start;
+  gap: 7px; width: 100%; min-height: 32px; padding: 6px 10px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius);
+  background: var(--surface); color: var(--text);
+  font-size: 13px; font-family: inherit; cursor: pointer;
+  unicode-bidi: plaintext; overflow: hidden;
+}
+.mdp-btn:hover { border-color: var(--primary); }
+.mdp-btn:focus { outline: 2px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  border-color: var(--primary); }
+.mdp-btn:disabled { opacity: .55; cursor: not-allowed; }
+.mdp-btn .mdp-ic { width: 14px; height: 14px; flex: 0 0 auto;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round;
+  stroke-linejoin: round; color: var(--muted); }
+.mdp-btn:not(.mdp-empty) .mdp-ic { color: var(--primary); }
+.mdp-btn .mdp-label { overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.mdp-btn.mdp-empty .mdp-label { color: var(--muted); font-weight: 400; }
+
+/* The calendar popover is a fixed-position child of <body> so no scroll
+ * container or overflow panel can ever clip it. */
+.mdp-popup {
+  position: fixed; z-index: 400; width: 296px;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .22);
+  padding: 10px; user-select: none;
+}
+.mdp-popup .mdp-head { display: flex; align-items: center;
+  justify-content: space-between; margin-bottom: 6px; }
+.mdp-popup .mdp-title {
+  flex: 1 1 auto; border: none; background: transparent; color: var(--text);
+  font-size: 13px; font-weight: 700; font-family: inherit; cursor: pointer;
+  padding: 5px 6px; border-radius: var(--radius-sm); text-align: center;
+}
+.mdp-popup .mdp-title:hover { background: var(--surface-2); color: var(--primary); }
+.mdp-popup .mdp-nav {
+  flex: 0 0 auto; width: 28px; height: 28px; border: 1px solid var(--border);
+  background: var(--surface); border-radius: var(--radius-sm); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted);
+}
+.mdp-popup .mdp-nav:hover { color: var(--primary); border-color: var(--primary); }
+.mdp-popup .mdp-ic { width: 15px; height: 15px; fill: none;
+  stroke: currentColor; stroke-width: 2; stroke-linecap: round;
+  stroke-linejoin: round; }
+.mdp-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+.mdp-dow {
+  text-align: center; font-size: 10.5px; font-weight: 700;
+  color: var(--muted); padding: 4px 0 6px; unicode-bidi: plaintext;
+}
+.mdp-cell, .mdp-day, .mdp-month, .mdp-year {
+  display: flex; align-items: center; justify-content: center;
+  height: 34px; border: 1px solid transparent; border-radius: var(--radius-sm);
+  background: transparent; color: var(--text); font-size: 12.5px;
+  font-family: inherit; cursor: pointer; unicode-bidi: plaintext;
+}
+.mdp-cell.mdp-off { cursor: default; visibility: hidden; }
+.mdp-day:hover, .mdp-month:hover, .mdp-year:hover {
+  background: var(--primary-soft); color: var(--primary); border-color: var(--primary);
+}
+.mdp-day.mdp-today { color: var(--primary); font-weight: 700;
+  border-color: var(--border-strong); }
+.mdp-day.mdp-sel, .mdp-month.mdp-sel, .mdp-year.mdp-sel {
+  background: var(--primary); color: #fff; border-color: var(--primary);
+  font-weight: 700;
+}
+.mdp-day.mdp-sel.mdp-today { background: var(--primary); color: #fff; }
+.mdp-month-grid, .mdp-year-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+  padding: 4px 0 6px; }
+.mdp-month, .mdp-year { height: 38px; font-size: 12px; }
+.mdp-foot { display: flex; justify-content: space-between; gap: 8px;
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.mdp-foot button {
+  flex: 1 1 0; border: 1px solid var(--border); background: var(--surface);
+  color: var(--text); border-radius: var(--radius); padding: 6px 0;
+  font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer;
+}
+.mdp-foot button:hover { border-color: var(--primary); color: var(--primary); }
+.mdp-clear-btn:hover { border-color: var(--danger) !important; color: var(--danger) !important; }

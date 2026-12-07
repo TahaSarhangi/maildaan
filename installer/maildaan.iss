@@ -35,7 +35,7 @@
 ; ============================================================================
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.5.1"
 #endif
 
 #define AppIdGuid "{{F8FF4FD1-7339-4E20-B086-F2E1D3428142}"

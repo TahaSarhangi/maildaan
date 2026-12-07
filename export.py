@@ -40,6 +40,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 import config
+import jalali
 
 # Characters Excel forbids inside text cells: C0 except TAB/LF/CR, plus DEL.
 _ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -147,40 +148,23 @@ def sanitize_cell(value, limit=True):
 
 # ------------------------------------------------------------------- calendars
 
-def gregorian_to_jalali(gy: int, gm: int, gd: int):
-    """Gregorian date -> Solar Hijri (Jalali) date as (year, month, day).
+# The canonical Jalali conversion lives in jalali.py (shared with the
+# storage layer so SQL buckets and report labels can never disagree).
+gregorian_to_jalali = jalali.gregorian_to_jalali
+jalali_to_gregorian = jalali.jalali_to_gregorian
+JALALI_MONTHS = jalali.JALALI_MONTHS
 
-    Classic 979/12053 algorithm (Pournader/Toossi): days are counted from
-    1600-03-01 (Gregorian) == 979-01-01 (Jalali).
-    """
-    g_days_in_month = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-    j_days_in_month = (31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29)
+# Bucket keys are exactly 5 ('jYYYY' / 'YYYY'), 8 ('jYYYY-MM' / 'YYYY-MM')
+# or 10/11 ('jYYYY-MM-DD' / 'YYYY-MM-DD') characters; the Jalali keys carry
+# the 'j' prefix so every label/range helper can tell the two calendars
+# apart unambiguously.
+JALALI_KEY_PREFIX = "j"
 
-    gy2 = gy - 1600
-    g_day_no = 365 * gy2 + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
-    for i in range(gm - 1):
-        g_day_no += g_days_in_month[i]
-    if gm > 2 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0):
-        g_day_no += 1
-    g_day_no += gd - 1
 
-    j_day_no = g_day_no - 79
-    j_np = j_day_no // 12053
-    j_day_no %= 12053
-    jy = 979 + 33 * j_np + 4 * (j_day_no // 1461)
-    j_day_no %= 1461
-
-    if j_day_no >= 366:
-        jy += (j_day_no - 1) // 365
-        j_day_no = (j_day_no - 1) % 365
-
-    jm, jd = 1, j_day_no + 1
-    for i in range(12):
-        if j_day_no < j_days_in_month[i]:
-            jm, jd = i + 1, j_day_no + 1
-            break
-        j_day_no -= j_days_in_month[i]
-    return jy, jm, jd
+def calendar_of_bucket(key) -> str:
+    """'jalali' when the bucket key is a Jalali key, else 'gregorian'."""
+    return ("jalali" if key and str(key)[:1] == JALALI_KEY_PREFIX
+            else "gregorian")
 
 
 def fa_digits(text) -> str:
@@ -510,13 +494,19 @@ def scope_description(scope_cfg, locale, account) -> str:
 
 # ------------------------------------------------------------------- analytics
 
-def monthly_activity(messages) -> list:
+def monthly_activity(messages, jalali_buckets=False) -> list:
     """(month key, total, incoming, outgoing) rows in chronological order.
 
     The incoming/outgoing buckets use the same definitions as the summary
     (drafts belong to neither). Messages without a stored date are not
     dropped: they form their own final row with key None so the monthly
     totals always reconcile with the overall report total.
+
+    `jalali_buckets` buckets by the actual Jalali calendar (key
+    'jYYYY-MM'): a Persian workbook then aggregates by Jalali month
+    boundaries instead of relabeling Gregorian buckets with Persian month
+    names. The keys of both calendars are zero-padded, so chronological
+    order is preserved either way.
     """
     counts, undated = {}, None
 
@@ -535,7 +525,11 @@ def monthly_activity(messages) -> list:
         if parsed is None:
             undated = bump(undated or (0, 0, 0))
             continue
-        key = parsed.strftime("%Y-%m")
+        if jalali_buckets:
+            key = jalali.gregorian_to_jalali(parsed.year, parsed.month, 1)
+            key = "j%04d-%02d" % (key[0], key[1])
+        else:
+            key = parsed.strftime("%Y-%m")
         counts[key] = bump(counts.get(key, (0, 0, 0)))
     rows = [(key, *counts[key]) for key in sorted(counts)]
     if undated:
@@ -543,22 +537,21 @@ def monthly_activity(messages) -> list:
     return rows
 
 
-# Persian (Jalali) month names, in calendar order.
-_JALALI_MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
-                  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+# Persian (Jalali) month names, in calendar order (jalali.JALALI_MONTHS).
+_JALALI_MONTHS = jalali.JALALI_MONTHS
 
 
 def month_label(key, style) -> str:
     """Display label for one monthly_activity key.
 
-    Persian reports use Jalali year/month labels; the underlying rows stay
-    sorted by the Gregorian key, so chronological order is preserved.
+    Persian reports use Jalali year/month labels; the rows stay sorted by
+    the bucket key, so chronological order is preserved in both calendars.
     """
     if key is None:
         return style.tr("undated", "Undated")
     if not style.fa:
         return key
-    jy, jm, _ = gregorian_to_jalali(int(key[:4]), int(key[5:7]), 1)
+    jy, jm = int(key[1:5]), int(key[6:8])
     if 1 <= jm <= len(_JALALI_MONTHS):
         return f"{_JALALI_MONTHS[jm - 1]} {fa_digits(f'{jy:04d}')}"
     return fa_digits(f"{jy:04d}/{jm:02d}")
@@ -1159,7 +1152,7 @@ def build_report(db, options: dict, lang: str, account, path: str) -> dict:
     for mid, names in attachment_names.items():
         attachment_names[mid] = ", ".join(names)
 
-    month_rows = monthly_activity(messages)
+    month_rows = monthly_activity(messages, jalali_buckets=style.fa)
     months = [(month_label(key, style), total, inc, out)
               for key, total, inc, out in month_rows]
     dates = [parse_date(m.get("date_utc")) for m in messages]
@@ -1310,22 +1303,34 @@ def build_report(db, options: dict, lang: str, account, path: str) -> dict:
 def _activity_label(key, granularity, style):
     """Localized label of one activity bucket key.
 
-    Persian workbooks use Jalali labels while the rows stay sorted by the
-    Gregorian key, exactly like the report's monthly activity table.
+    A Persian scope aggregates with the real Jalali calendar (bucket keys
+    'jYYYY…'), so the label is produced from that key directly. Gregorian
+    keys are converted for a Persian workbook; rows stay sorted by the
+    bucket key in both calendars.
     """
     if key is None:
         return style.tr("undated", "Undated")
+    k = str(key)
+    if k[:1] == "j":
+        jy = int(k[1:5])
+        jm = int(k[6:8]) if len(k) >= 8 else 1
+        jd = int(k[9:11]) if len(k) >= 11 else 1
+        if granularity == "year":
+            return fa_digits(f"{jy:04d}")
+        if granularity == "month":
+            if 1 <= jm <= len(_JALALI_MONTHS):
+                return f"{_JALALI_MONTHS[jm - 1]} {fa_digits(f'{jy:04d}')}"
+            return fa_digits(f"{jy:04d}/{jm:02d}")
+        return fa_digits(f"{jy}/{jm:02d}/{jd:02d}")
+    if not style.fa:
+        return k
     if granularity == "year":
-        if not style.fa:
-            return key
-        jy, _, _ = gregorian_to_jalali(int(key[:4]), 1, 1)
+        jy, _, _ = gregorian_to_jalali(int(k[:4]), 1, 1)
         return fa_digits(f"{jy:04d}")
     if granularity == "month":
-        return month_label(key, style)
-    if not style.fa:
-        return key
-    jy, jm, jd = gregorian_to_jalali(int(key[:4]), int(key[5:7]),
-                                     int(key[8:10]))
+        return month_label(k, style)
+    jy, jm, jd = gregorian_to_jalali(int(k[:4]), int(k[5:7]),
+                                     int(k[8:10]))
     return fa_digits(f"{jy}/{jm:02d}/{jd:02d}")
 
 
@@ -1470,6 +1475,12 @@ def _write_analytics_activity(wb, style, payload):
              t.get("activityMonthly", "Monthly activity")
              if granularity == "month" else
              t.get("activityYearly", "Yearly activity"))
+    # A Persian scope buckets by the real Jalali calendar: the sheet title
+    # says so, so a reader never mistakes an Aban bucket for a Gregorian
+    # month.
+    if payload.get("calendar") == "jalali":
+        title += " (" + t.get("subCalendarJalali",
+                              "Solar Hijri calendar") + ")"
     with_drafts = bool((payload.get("scope") or {}).get("include_drafts"))
     ws = wb.create_sheet(t.get("sheetActivity", "Activity"))
     headers = [title, t.get("monthIncoming", "Incoming"),
@@ -3650,8 +3661,9 @@ def _write_topics_activity(wb, style, payload):
         _write_header(ws, row, headers, style)
         row += 1
         for item in activity.get("rows") or []:
-            _value_cell(ws, row, 1, item.get("bucket") or "", style,
-                        ltr=not style.fa)
+            _value_cell(ws, row, 1,
+                        _activity_label(item.get("bucket"), granularity, style),
+                        style, ltr=not style.fa)
             _value_cell(ws, row, 2, item.get("incoming") or 0, style,
                         num=True, center=True)
             _value_cell(ws, row, 3, item.get("outgoing") or 0, style,
