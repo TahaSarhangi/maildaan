@@ -3,10 +3,11 @@
 # میل‌دان (MailDaan)
 
 **میل‌دان** برنامه‌ای **رایگان و متن‌باز** برای ویندوز است که با **پشتیبان‌گیری از
-ایمیل‌ها**، آرشیویی کامل و محلی از آن‌ها روی همان رایانهٔ شما می‌سازد. کافی است
-یک‌بار حساب ایمیل خود را به برنامه معرفی کنید تا همهٔ پیام‌ها و **فایل‌های پیوست**
-دریافت و ذخیره شوند؛ از آن پس می‌توانید ایمیل‌ها را **بدون هیچ اتصال اینترنتی**
-بخوانید، در میان آن‌ها جستجو کنید و از آن‌ها خروجی بگیرید.
+ایمیل‌ها**، آرشیویی کامل و محلی از آن‌ها روی همان رایانهٔ شما می‌سازد و سپس
+امکاناتی کامل برای **مرور، جستجو، تحلیل، بازرسی امنیتی و سازمان‌دهی** ایمیل‌ها
+در اختیار شما می‌گذارد — همه به‌صورت **کاملاً آفلاین**. کافی است یک‌بار حساب ایمیل
+خود را به برنامه معرفی کنید تا همهٔ پیام‌ها و **فایل‌های پیوست** دریافت و ذخیره
+شوند.
 
 رابط کاربری میل‌دان **دوزبانه (فارسی/انگلیسی)** است و زبان و جهت رابط را می‌توان در
 هر لحظه تغییر داد.
@@ -20,6 +21,13 @@
 - **توسعه‌دهنده:** Titanium — [https://github.com/TahaSarhangi](https://github.com/TahaSarhangi)
 - **نسخه:** ۱.۵.۱ (1.5.1)
 - **پروانه:** MIT (متن پروانه در [LICENSE](LICENSE))
+
+<p align="center">
+  <img src="docs/screenshots/archive-fa-light.png" width="860"
+       alt="فضای کاری آرشیو میل‌دان: پوشه‌ها، برچسب‌ها، فهرست پیام‌ها و قاب خواندن (فارسی، پوستهٔ روشن)" />
+</p>
+<sub><p align="center">فضای کاری آرشیو — پوشه‌ها، برچسب‌ها، فهرست پیام‌ها و قاب خواندن —
+مرور یک آرشیوِ نمونه (داده‌های ساختگی، بدون پیام یا حساب واقعی) کاملاً آفلاین.</p></sub>
 
 ## چرا میل‌دان
 
@@ -200,12 +208,51 @@
 
 ## تصاویر
 
-این تصاویر در یک محیط واقعی ثبت شده‌اند.
+همهٔ تصاویر از میل‌دان ۱.۵.۱ به‌صورت زنده و در حال مرور یک **آرشیو نمونه** گرفته شده‌اند
+(داده‌های ساختگی — بدون پیام، حساب یا شخص واقعی). همان فضاهای کاری در رابط انگلیسی در
+[README.md](README.md) نمایش داده شده‌اند.
 
-<p float="right">
-  <img src="docs/screenshots/persian-interface.jpg" width="420" alt="رابط فارسی میل‌دان" />
-  <img src="docs/screenshots/english-interface.jpg" width="420" alt="رابط انگلیسی میل‌دان" />
-</p>
+<table>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/message-fa-light.png"><img src="docs/screenshots/message-fa-light.png" width="100%" alt="جزئیات پیام"/></a>
+      <sub>جزئیات پیام</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/security-fa-light.png"><img src="docs/screenshots/security-fa-light.png" width="100%" alt="بازرس امنیتی ایمیل"/></a>
+      <sub>بازرس امنیتی ایمیل</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/analytics-activity-fa-light.png"><img src="docs/screenshots/analytics-activity-fa-light.png" width="100%" alt="تحلیل‌ها — فعالیت و زمان"/></a>
+      <sub>تحلیل‌ها — فعالیت و زمان</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/analytics-network-fa-light.png"><img src="docs/screenshots/analytics-network-fa-light.png" width="100%" alt="تحلیل‌ها — شبکهٔ ارتباطات"/></a>
+      <sub>تحلیل‌ها — شبکهٔ ارتباطات</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/topics-fa-light.png"><img src="docs/screenshots/topics-fa-light.png" width="100%" alt="موضوع‌ها و بینش‌ها"/></a>
+      <sub>موضوع‌ها و بینش‌ها</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/contacts-fa-light.png"><img src="docs/screenshots/contacts-fa-light.png" width="100%" alt="مخاطبین و سازمان‌ها"/></a>
+      <sub>مخاطبین و سازمان‌ها</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/health-fa-light.png"><img src="docs/screenshots/health-fa-light.png" width="100%" alt="سلامت آرشیو"/></a>
+      <sub>سلامت آرشیو</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/archive-fa-dark.png"><img src="docs/screenshots/archive-fa-dark.png" width="100%" alt="فضای کاری آرشیو در پوستهٔ تیره"/></a>
+      <sub>آرشیو — پوستهٔ تیره</sub>
+    </td>
+    <td width="33%"></td>
+  </tr>
+</table>
 
 
 ## دانلود و نصب

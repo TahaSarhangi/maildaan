@@ -1,15 +1,23 @@
 # MailDaan
 
-**MailDaan** (میل‌دان) is a free, open-source **offline email archive and explorer** for
-Windows. It **supports Persian and English**, connects to **compatible IMAP accounts**, downloads every
-accessible message and attachment into a fully local archive, and then lets you browse,
-search and export your email — **completely offline**.
+**MailDaan** (میل‌دان) is a free, open-source **local email archive and analysis
+workstation** for Windows. It **supports Persian and English**, connects to **compatible
+IMAP accounts**, downloads every accessible message and attachment into a fully local
+archive, and then lets you browse, search, analyze, inspect and organize your email —
+**completely offline**.
 
 **Language:** [English](README.md) · [فارسی (Persian)](README.fa.md)
 
 - **Developer:** Titanium — https://github.com/TahaSarhangi
 - **Version:** 1.5.1
 - **License:** MIT (see [LICENSE](LICENSE))
+
+<p align="center">
+  <img src="docs/screenshots/archive-en-light.png" width="860"
+       alt="MailDaan archive workspace: folders, tags, message list and reading pane (English, light theme)" />
+</p>
+<sub><p align="center">The archive workspace — folders, tags, message list and the
+reading pane — browsing a synthetic sample archive fully offline.</p></sub>
 
 ## Why MailDaan
 
@@ -184,12 +192,51 @@ Update delivers) and is deliberately **not** removed by MailDaan's uninstaller.
 
 ## Screenshots
 
-These screens were captured in a live environment.
+All screens show MailDaan 1.5.1 live, browsing a **synthetic sample archive** (fictional
+sample data — no real messages, accounts or people). The same workspaces in the Persian
+(RTL) interface are shown in [README.fa.md](README.fa.md).
 
-<p float="left">
-  <img src="docs/screenshots/english-interface.jpg" width="420" alt="MailDaan English interface" />
-  <img src="docs/screenshots/persian-interface.jpg" width="420" alt="MailDaan Persian interface" />
-</p>
+<table>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/message-en-light.png"><img src="docs/screenshots/message-en-light.png" width="100%" alt="Message detail"/></a>
+      <sub>Message detail</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/security-en-light.png"><img src="docs/screenshots/security-en-light.png" width="100%" alt="Email Security Inspector"/></a>
+      <sub>Email Security Inspector</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/analytics-activity-en-light.png"><img src="docs/screenshots/analytics-activity-en-light.png" width="100%" alt="Analytics — activity and time"/></a>
+      <sub>Analytics — activity &amp; time</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/analytics-network-en-light.png"><img src="docs/screenshots/analytics-network-en-light.png" width="100%" alt="Analytics — communication network"/></a>
+      <sub>Analytics — network</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/topics-en-light.png"><img src="docs/screenshots/topics-en-light.png" width="100%" alt="Topic &amp; Market Insights"/></a>
+      <sub>Topic &amp; Market Insights</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/contacts-en-light.png"><img src="docs/screenshots/contacts-en-light.png" width="100%" alt="Contacts &amp; Organizations"/></a>
+      <sub>Contacts &amp; Organizations</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/health-en-light.png"><img src="docs/screenshots/health-en-light.png" width="100%" alt="Archive Health diagnostics"/></a>
+      <sub>Archive Health</sub>
+    </td>
+    <td width="33%" align="center" valign="bottom">
+      <a href="docs/screenshots/archive-en-dark.png"><img src="docs/screenshots/archive-en-dark.png" width="100%" alt="Archive workspace in the dark theme"/></a>
+      <sub>Archive — dark theme</sub>
+    </td>
+    <td width="33%"></td>
+  </tr>
+</table>
 
 
 ## Download and install
